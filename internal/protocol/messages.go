@@ -1,0 +1,203 @@
+package protocol
+
+// 所有客户端可见 JSON 结构严格采用扁平字段 + 强类型数组，禁止输出动态 map[string]T，
+// 确保 Unity JsonUtility 在 PC / 移动 / WebGL / 小游戏 / 主机 IL2CPP 下 100% 原生反序列化。
+
+type CreateSessionRequest struct {
+	MatchID            string   `json:"matchId"`
+	RoomID             string   `json:"roomId"`
+	Mode               string   `json:"mode"` // "coop" | "solo" | "endless"
+	MaxPlayers         int      `json:"maxPlayers"`
+	Affixes            []string `json:"affixes"`
+	RoomThemeID        string   `json:"roomThemeId"`
+	SharedByPlayerID   string   `json:"sharedByPlayerId"`
+	PlatformCallback   string   `json:"platformCallbackUrl"`
+	ExpectedPlayerIDs  []string `json:"expectedPlayerIds"`
+}
+
+type CreateSessionResponse struct {
+	Ok             bool     `json:"ok"`
+	MatchID        string   `json:"matchId"`
+	RoomID         string   `json:"roomId"`
+	WsPath         string   `json:"wsPath"`
+	Mode           string   `json:"mode"`
+	Affixes        []string `json:"affixes"`
+	RoomThemeID    string   `json:"roomThemeId"`
+	CombatBonus    int      `json:"combatBonus"`
+}
+
+// ClientMessage 客户端通过 WebSocket 发送的扁平指令包。
+type ClientMessage struct {
+	Type       string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "choose_endless" | "extract_now" | "emote" | "ping"
+	Seq        int64   `json:"seq"`
+	MoveX      float32 `json:"moveX"`
+	MoveY      float32 `json:"moveY"`
+	UpgradeID  string  `json:"upgradeId"`
+	EmoteID    string  `json:"emoteId"`
+	EnterEndless bool  `json:"enterEndless"`
+}
+
+// ServerEnvelope 服务端下发给客户端的扁平消息外壳，兼容 Unity JsonUtility。
+type ServerEnvelope struct {
+	Type           string              `json:"type"` // "welcome" | "snapshot" | "upgrade_offer" | "emote_broadcast" | "settlement" | "pong" | "error"
+	ServerTimeMs   int64               `json:"serverTimeMs"`
+	MatchID        string              `json:"matchId"`
+	RoomID         string              `json:"roomId"`
+	PlayerID       string              `json:"playerId"`
+	ReconnectToken string              `json:"reconnectToken"`
+	ErrorMessage   string              `json:"errorMessage"`
+	Snapshot       *BattleSnapshot     `json:"snapshot,omitempty"`
+	UpgradeOffer   *UpgradeOfferView   `json:"upgradeOffer,omitempty"`
+	EmoteEvent     *EmoteBroadcastView `json:"emoteEvent,omitempty"`
+	Settlement     *SettlementSummary  `json:"settlement,omitempty"`
+}
+
+type BattleSnapshot struct {
+	Tick             int64            `json:"tick"`
+	ElapsedSec       float32          `json:"elapsedSec"`
+	Wave             int              `json:"wave"`
+	Phase            string           `json:"phase"` // "running" | "boss_clear_choice" | "endless" | "settled"
+	EndlessMode      bool             `json:"endlessMode"`
+	RoomThemeID      string           `json:"roomThemeId"`
+	SharedByPlayerID string           `json:"sharedByPlayerId"`
+	TeamThemeCombatBonus int          `json:"teamThemeCombatBonus"`
+	Affixes          []string         `json:"affixes"`
+	TeamLevel        int              `json:"teamLevel"`
+	TeamXp           int              `json:"teamXp"`
+	NextLevelXp      int              `json:"nextLevelXp"`
+	TotalKills       int              `json:"totalKills"`
+	Players          []PlayerView     `json:"players"`
+	Monsters         []MonsterView    `json:"monsters"`
+	Projectiles      []ProjectileView `json:"projectiles"`
+	Pickups          []PickupView     `json:"pickups"`
+	Shrines          []ShrineView     `json:"shrines"`
+}
+
+type PlayerView struct {
+	PlayerID          string   `json:"playerId"`
+	Nickname          string   `json:"nickname"`
+	HeroID            string   `json:"heroId"`
+	SkinID            string   `json:"skinId"`
+	X                 float32  `json:"x"`
+	Y                 float32  `json:"y"`
+	FacingLeft        bool     `json:"facingLeft"`
+	Moving            bool     `json:"moving"`
+	Hp                int      `json:"hp"`
+	MaxHp             int      `json:"maxHp"`
+	Downed            bool     `json:"downed"`
+	ReviveProgress    float32  `json:"reviveProgress"`
+	Connected         bool     `json:"connected"`
+	Kills             int      `json:"kills"`
+	CoinsCollected    int      `json:"coinsCollected"`
+	RerollsRemaining  int      `json:"rerollsRemaining"`
+	PendingUpgrade    bool     `json:"pendingUpgrade"`
+	ActiveAbilityIDs  []string `json:"activeAbilityIds"`
+}
+
+type MonsterView struct {
+	EntityID   int64   `json:"entityId"`
+	ActorID    string  `json:"actorId"`
+	Name       string  `json:"name"`
+	IsBoss     bool    `json:"isBoss"`
+	X          float32 `json:"x"`
+	Y          float32 `json:"y"`
+	FacingLeft bool    `json:"facingLeft"`
+	Hp         int     `json:"hp"`
+	MaxHp      int     `json:"maxHp"`
+}
+
+type ProjectileView struct {
+	EntityID int64   `json:"entityId"`
+	SpriteID string  `json:"spriteId"`
+	OwnerID  string  `json:"ownerId"`
+	X        float32 `json:"x"`
+	Y        float32 `json:"y"`
+}
+
+type PickupView struct {
+	EntityID int64   `json:"entityId"`
+	Kind     string  `json:"kind"` // "xp" | "coin" | "heal" | "chest" | "magnet"
+	SpriteID string  `json:"spriteId"`
+	X        float32 `json:"x"`
+	Y        float32 `json:"y"`
+}
+
+type ShrineView struct {
+	ShrineID    string  `json:"shrineId"`
+	Kind        string  `json:"kind"` // "shrine_gold_pot" | "shrine_thunder_seal" | "shrine_healing_spring"
+	Title       string  `json:"title"`
+	X           float32 `json:"x"`
+	Y           float32 `json:"y"`
+	Radius      float32 `json:"radius"`
+	Progress    float32 `json:"progress"` // 0..1
+	Completed   bool    `json:"completed"`
+}
+
+type UpgradeCardView struct {
+	UpgradeID   string `json:"upgradeId"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	IconID      string `json:"iconId"`
+	Category    string `json:"category"` // "weapon" | "passive"
+	NextLevel   int    `json:"nextLevel"`
+}
+
+type UpgradeOfferView struct {
+	OfferID          int64             `json:"offerId"`
+	TeamLevel        int               `json:"teamLevel"`
+	RerollsRemaining int               `json:"rerollsRemaining"`
+	CanSkip          bool              `json:"canSkip"`
+	SkipRewardText   string            `json:"skipRewardText"`
+	Choices          []UpgradeCardView `json:"choices"`
+}
+
+type EmoteBroadcastView struct {
+	PlayerID string `json:"playerId"`
+	Nickname string `json:"nickname"`
+	EmoteID  string `json:"emoteId"`
+}
+
+type PlayerSettlementRow struct {
+	PlayerID         string `json:"playerId"`
+	Nickname         string `json:"nickname"`
+	HeroID           string `json:"heroId"`
+	Kills            int    `json:"kills"`
+	RevivesAssisted  int    `json:"revivesAssisted"`
+	ShrinesCompleted int    `json:"shrinesCompleted"`
+	PassXpEarned     int    `json:"passXpEarned"`
+	FestiveCoins     int    `json:"festiveCoins"`
+	IsMvp            bool   `json:"isMvp"`
+}
+
+type SettlementSummary struct {
+	MatchID            string                `json:"matchId"`
+	RoomID             string                `json:"roomId"`
+	Result             string                `json:"result"` // "victory" | "extracted" | "defeat"
+	WavesCleared       int                   `json:"wavesCleared"`
+	DurationSec        int                   `json:"durationSec"`
+	EndlessModeReached bool                  `json:"endlessModeReached"`
+	Affixes            []string              `json:"affixes"`
+	RoomThemeID        string                `json:"roomThemeId"`
+	TotalKills         int                   `json:"totalKills"`
+	Players            []PlayerSettlementRow `json:"players"`
+}
+
+type SessionStatusResponse struct {
+	Ok               bool     `json:"ok"`
+	MatchID          string   `json:"matchId"`
+	RoomID           string   `json:"roomId"`
+	Phase            string   `json:"phase"`
+	Wave             int      `json:"wave"`
+	ConnectedPlayers int      `json:"connectedPlayers"`
+	TotalPlayers     int      `json:"totalPlayers"`
+	Affixes          []string `json:"affixes"`
+	RoomThemeID      string   `json:"roomThemeId"`
+	Settled          bool     `json:"settled"`
+}
+
+type HealthResponse struct {
+	Ok            bool   `json:"ok"`
+	Service       string `json:"service"`
+	ActiveRooms   int    `json:"activeRooms"`
+	ServerTimeMs  int64  `json:"serverTimeMs"`
+}

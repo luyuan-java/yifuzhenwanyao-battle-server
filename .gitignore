@@ -1,0 +1,7 @@
+bin/
+*.exe
+*.out
+*.test
+*.log
+.DS_Store
+Thumbs.db
