@@ -88,6 +88,7 @@ type PlayerView struct {
 	Nickname         string              `json:"nickname"`
 	HeroID           string              `json:"heroId"`
 	SkinID           string              `json:"skinId"`
+	EquippedVfxID    string              `json:"equippedVfxId"`
 	X                float32             `json:"x"`
 	Y                float32             `json:"y"`
 	FacingLeft       bool                `json:"facingLeft"`
@@ -122,13 +123,14 @@ type MonsterView struct {
 }
 
 type ProjectileView struct {
-	EntityID int64   `json:"entityId"`
-	SpriteID string  `json:"spriteId"`
-	OwnerID  string  `json:"ownerId"`
-	X        float32 `json:"x"`
-	Y        float32 `json:"y"`
-	Vx       float32 `json:"vx"`
-	Vy       float32 `json:"vy"`
+	EntityID  int64   `json:"entityId"`
+	SpriteID  string  `json:"spriteId"`
+	VfxSkinID string  `json:"vfxSkinId"`
+	OwnerID   string  `json:"ownerId"`
+	X         float32 `json:"x"`
+	Y         float32 `json:"y"`
+	Vx        float32 `json:"vx"`
+	Vy        float32 `json:"vy"`
 }
 
 type PickupView struct {

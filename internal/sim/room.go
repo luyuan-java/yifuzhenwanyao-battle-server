@@ -102,6 +102,7 @@ type playerState struct {
 	nickname          string
 	heroID            string
 	skinID            string
+	equippedVfxID     string
 	x                 float32
 	y                 float32
 	inputX            float32
@@ -144,16 +145,17 @@ type monsterState struct {
 }
 
 type projectileState struct {
-	entityID int64
-	ownerID  string
-	spriteID string
-	x        float32
-	y        float32
-	vx       float32
-	vy       float32
-	damage   int
-	radius   float32
-	ttlSec   float32
+	entityID  int64
+	ownerID   string
+	spriteID  string
+	vfxSkinID string
+	x         float32
+	y         float32
+	vx        float32
+	vy        float32
+	damage    int
+	radius    float32
+	ttlSec    float32
 }
 
 type pickupState struct {
@@ -415,6 +417,7 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			nickname:         claims.Nickname,
 			heroID:           spec.ActorID,
 			skinID:           claims.SkinID,
+			equippedVfxID:    claims.EquippedVfxID,
 			x:                float32(math.Cos(spawnAngle) * 1.6),
 			y:                float32(math.Sin(spawnAngle) * 1.6),
 			hp:               spec.BaseMaxHp,
@@ -730,8 +733,24 @@ func heroUltimateMeta(heroID string) (title, iconID, spriteID string) {
 		return "回春甘露阵", "abilities__icon_gourd", "abilities__icon_gourd"
 	case "hero_leixiu":
 		return "九霄天雷诀", "abilities__icon_thunder", "abilities__icon_thunder"
+	case "hero_huofu":
+		return "赤焰招财阵", "abilities__ability_molotov", "abilities__ability_molotov"
+	case "hero_jianxia":
+		return "玉衡万刃阵", "abilities__ability_shuriken", "abilities__ability_shuriken"
 	default:
 		return "万剑镇妖符", "abilities__icon_sword", "combat__weapon_sword"
+	}
+}
+
+// applyProjectileVfxSkin 纯视觉皮肤映射（严守 0 伤害/0 冷却/0 范围变化）。
+func applyProjectileVfxSkin(baseSprite, vfxSkinID string) string {
+	switch vfxSkinID {
+	case "vfx_talisman_golden_ingot":
+		return "vfx_proj_golden_ingot"
+	case "vfx_sword_peach_blossom":
+		return "vfx_proj_peach_sword"
+	default:
+		return baseSprite
 	}
 }
 
@@ -740,7 +759,8 @@ func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 		return
 	}
 	p.ultimateCooldownSec = 8.0
-	_, _, sprite := heroUltimateMeta(p.heroID)
+	_, _, baseSprite := heroUltimateMeta(p.heroID)
+	sprite := applyProjectileVfxSkin(baseSprite, p.equippedVfxID)
 	dmg := int(float32(28+r.teamLevel*6) * p.damageMult)
 	const burstCount = 8
 	const speed = float32(11.5)
@@ -748,16 +768,17 @@ func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 		ang := float64(i) * (2.0 * math.Pi / float64(burstCount))
 		r.nextEntityID++
 		r.projectiles = append(r.projectiles, &projectileState{
-			entityID: r.nextEntityID,
-			ownerID:  p.playerID,
-			spriteID: sprite,
-			x:        p.x,
-			y:        p.y,
-			vx:       float32(math.Cos(ang)) * speed,
-			vy:       float32(math.Sin(ang)) * speed,
-			damage:   dmg,
-			radius:   1.05 + p.aoeRadiusBonus,
-			ttlSec:   1.35,
+			entityID:  r.nextEntityID,
+			ownerID:   p.playerID,
+			spriteID:  sprite,
+			vfxSkinID: p.equippedVfxID,
+			x:         p.x,
+			y:         p.y,
+			vx:        float32(math.Cos(ang)) * speed,
+			vy:        float32(math.Sin(ang)) * speed,
+			damage:    dmg,
+			radius:    1.05 + p.aoeRadiusBonus,
+			ttlSec:    1.35,
 		})
 	}
 	p.hp = minInt(p.maxHp, p.hp+14)
@@ -804,22 +825,24 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) {
 		if sprite == "" {
 			sprite = "combat__weapon_sword"
 		}
+		sprite = applyProjectileVfxSkin(sprite, p.equippedVfxID)
 		for i := 0; i < count; i++ {
 			spread := (float64(i) - float64(count-1)/2.0) * 0.22
 			ang := baseAngle + spread
 			speed := float32(10.5)
 			r.nextEntityID++
 			r.projectiles = append(r.projectiles, &projectileState{
-				entityID: r.nextEntityID,
-				ownerID:  p.playerID,
-				spriteID: sprite,
-				x:        p.x,
-				y:        p.y,
-				vx:       float32(math.Cos(ang)) * speed,
-				vy:       float32(math.Sin(ang)) * speed,
-				damage:   dmg,
-				radius:   0.85 + p.aoeRadiusBonus,
-				ttlSec:   1.45,
+				entityID:  r.nextEntityID,
+				ownerID:   p.playerID,
+				spriteID:  sprite,
+				vfxSkinID: p.equippedVfxID,
+				x:         p.x,
+				y:         p.y,
+				vx:        float32(math.Cos(ang)) * speed,
+				vy:        float32(math.Sin(ang)) * speed,
+				damage:    dmg,
+				radius:    0.85 + p.aoeRadiusBonus,
+				ttlSec:    1.45,
 			})
 		}
 	}
@@ -1259,6 +1282,7 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			Nickname:         p.nickname,
 			HeroID:           p.heroID,
 			SkinID:           p.skinID,
+			EquippedVfxID:    p.equippedVfxID,
 			X:                p.x,
 			Y:                p.y,
 			FacingLeft:       p.facingLeft,
@@ -1297,13 +1321,14 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 	projectiles := make([]protocol.ProjectileView, 0, len(r.projectiles))
 	for _, pr := range r.projectiles {
 		projectiles = append(projectiles, protocol.ProjectileView{
-			EntityID: pr.entityID,
-			SpriteID: pr.spriteID,
-			OwnerID:  pr.ownerID,
-			X:        pr.x,
-			Y:        pr.y,
-			Vx:       pr.vx,
-			Vy:       pr.vy,
+			EntityID:  pr.entityID,
+			SpriteID:  pr.spriteID,
+			VfxSkinID: pr.vfxSkinID,
+			OwnerID:   pr.ownerID,
+			X:         pr.x,
+			Y:         pr.y,
+			Vx:        pr.vx,
+			Vy:        pr.vy,
 		})
 	}
 	pickups := make([]protocol.PickupView, 0, len(r.pickups))

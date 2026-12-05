@@ -70,6 +70,22 @@ var HeroCatalog = map[string]HeroSpec{
 		StarterUpgrade: "weapon_thunder",
 		StarterSprite:  "abilities__icon_thunder",
 	},
+	"hero_huofu": {
+		ActorID:        "hero_huofu",
+		Name:           "赤焰符师",
+		BaseMaxHp:      118,
+		MoveSpeed:      4.55,
+		StarterUpgrade: "weapon_molotov",
+		StarterSprite:  "abilities__ability_molotov",
+	},
+	"hero_jianxia": {
+		ActorID:        "hero_jianxia",
+		Name:           "玉衡剑侠",
+		BaseMaxHp:      125,
+		MoveSpeed:      4.75,
+		StarterUpgrade: "weapon_shuriken",
+		StarterSprite:  "abilities__ability_shuriken",
+	},
 }
 
 var NormalMonsters = []MonsterSpec{

@@ -210,13 +210,14 @@ func TestCORSPreflightAndMultiplayerFlowWithSettlementCallback(t *testing.T) {
 
 	// 3. 两名玩家通过 HMAC 票据连入实时战斗服
 	tok1, _ := ticket.Sign(ticket.BattleClaims{
-		MatchID: "match_coop_001", RoomID: "room_coop_001", PlayerID: "player_1", Nickname: "青云弟子",
-		HeroID: "hero_daotong", SkinID: "skin_spring_daotong", RoomThemeID: "theme_spring_golden_courtyard",
+		MatchID: "match_coop_001", RoomID: "room_coop_001", PlayerID: "player_1", Nickname: "赤焰符师1",
+		HeroID: "hero_huofu", SkinID: "skin_huofu_caishen_robe", EquippedVfxID: "vfx_talisman_golden_ingot",
+		RoomThemeID: "theme_spring_golden_courtyard",
 		SharedByPlayerID: "player_1", CombatBonus: 0, IssuedAtUnix: time.Now().Unix(), ExpiresAtUnix: time.Now().Add(time.Hour).Unix(),
 	}, secret)
 	tok2, _ := ticket.Sign(ticket.BattleClaims{
-		MatchID: "match_coop_001", RoomID: "room_coop_001", PlayerID: "player_2", Nickname: "清荷师妹",
-		HeroID: "hero_lingyi", RoomThemeID: "theme_spring_golden_courtyard",
+		MatchID: "match_coop_001", RoomID: "room_coop_001", PlayerID: "player_2", Nickname: "玉衡剑侠2",
+		HeroID: "hero_jianxia", EquippedVfxID: "vfx_sword_peach_blossom", RoomThemeID: "theme_spring_golden_courtyard",
 		SharedByPlayerID: "player_1", CombatBonus: 0, IssuedAtUnix: time.Now().Unix(), ExpiresAtUnix: time.Now().Add(time.Hour).Unix(),
 	}, secret)
 
@@ -240,10 +241,30 @@ func TestCORSPreflightAndMultiplayerFlowWithSettlementCallback(t *testing.T) {
 		t.Fatalf("expected 2 players in co-op room, got %+v", w2)
 	}
 
-	// 4. 玩家 1 发送移动指令 + 本命符法大招 + 联机表情，验证多人快照同步与断线重连
+	// 4. 玩家 1 发送移动指令 + 本命符法大招 + 联机表情，验证多人快照同步、特效皮肤透传与断线重连
 	ws1.SendJSON(t, protocol.ClientMessage{Type: "input", Seq: 1, MoveX: 1, MoveY: 0})
 	ws1.SendJSON(t, protocol.ClientMessage{Type: "cast_ultimate", Seq: 2})
 	ws1.SendJSON(t, protocol.ClientMessage{Type: "emote", Seq: 3, EmoteID: "emote_spring_lantern"})
+
+	// 核验玩家 1 装备的「金元宝祥云」特效皮肤实时体现在弹幕快照中
+	seenVfxProj := false
+	for i := 0; i < 6; i++ {
+		env := ws2.ReadEnvelope(t, 3*time.Second)
+		if env.Snapshot != nil {
+			for _, pr := range env.Snapshot.Projectiles {
+				if pr.OwnerID == "player_1" && pr.SpriteID == "vfx_proj_golden_ingot" && pr.VfxSkinID == "vfx_talisman_golden_ingot" {
+					seenVfxProj = true
+					break
+				}
+			}
+		}
+		if seenVfxProj {
+			break
+		}
+	}
+	if !seenVfxProj {
+		t.Fatalf("expected teammate snapshot to display player_1 equipped golden ingot VFX projectile")
+	}
 
 	// 断线后使用 ReconnectToken 重连
 	ws1.Close()
