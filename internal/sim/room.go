@@ -860,7 +860,7 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 		sprite := "original-base__item_regen"
 		if m.spec.IsBoss {
 			kind = "chest"
-			sprite = "original-base__item_heal"
+			sprite = "original-base__chest_closed"
 		}
 		r.pickups = append(r.pickups, &pickupState{
 			entityID: r.nextEntityID,
