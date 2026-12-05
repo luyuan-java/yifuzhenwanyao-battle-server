@@ -28,13 +28,13 @@ type CreateSessionResponse struct {
 
 // ClientMessage 客户端通过 WebSocket 发送的扁平指令包。
 type ClientMessage struct {
-	Type       string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "choose_endless" | "extract_now" | "emote" | "ping"
-	Seq        int64   `json:"seq"`
-	MoveX      float32 `json:"moveX"`
-	MoveY      float32 `json:"moveY"`
-	UpgradeID  string  `json:"upgradeId"`
-	EmoteID    string  `json:"emoteId"`
-	EnterEndless bool  `json:"enterEndless"`
+	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "ping"
+	Seq          int64   `json:"seq"`
+	MoveX        float32 `json:"moveX"`
+	MoveY        float32 `json:"moveY"`
+	UpgradeID    string  `json:"upgradeId"`
+	EmoteID      string  `json:"emoteId"`
+	EnterEndless bool    `json:"enterEndless"`
 }
 
 // ServerEnvelope 服务端下发给客户端的扁平消息外壳，兼容 Unity JsonUtility。
@@ -73,25 +73,40 @@ type BattleSnapshot struct {
 	Shrines          []ShrineView     `json:"shrines"`
 }
 
+type PlayerAbilityView struct {
+	AbilityID     string  `json:"abilityId"`
+	Title         string  `json:"title"`
+	IconID        string  `json:"iconId"`
+	Category      string  `json:"category"` // "weapon" | "passive"
+	Level         int     `json:"level"`
+	MaxLevel      int     `json:"maxLevel"`
+	CooldownRatio float32 `json:"cooldownRatio"`
+}
+
 type PlayerView struct {
-	PlayerID          string   `json:"playerId"`
-	Nickname          string   `json:"nickname"`
-	HeroID            string   `json:"heroId"`
-	SkinID            string   `json:"skinId"`
-	X                 float32  `json:"x"`
-	Y                 float32  `json:"y"`
-	FacingLeft        bool     `json:"facingLeft"`
-	Moving            bool     `json:"moving"`
-	Hp                int      `json:"hp"`
-	MaxHp             int      `json:"maxHp"`
-	Downed            bool     `json:"downed"`
-	ReviveProgress    float32  `json:"reviveProgress"`
-	Connected         bool     `json:"connected"`
-	Kills             int      `json:"kills"`
-	CoinsCollected    int      `json:"coinsCollected"`
-	RerollsRemaining  int      `json:"rerollsRemaining"`
-	PendingUpgrade    bool     `json:"pendingUpgrade"`
-	ActiveAbilityIDs  []string `json:"activeAbilityIds"`
+	PlayerID         string              `json:"playerId"`
+	Nickname         string              `json:"nickname"`
+	HeroID           string              `json:"heroId"`
+	SkinID           string              `json:"skinId"`
+	X                float32             `json:"x"`
+	Y                float32             `json:"y"`
+	FacingLeft       bool                `json:"facingLeft"`
+	Moving           bool                `json:"moving"`
+	Hp               int                 `json:"hp"`
+	MaxHp            int                 `json:"maxHp"`
+	Downed           bool                `json:"downed"`
+	ReviveProgress   float32             `json:"reviveProgress"`
+	Connected        bool                `json:"connected"`
+	Kills            int                 `json:"kills"`
+	CoinsCollected   int                 `json:"coinsCollected"`
+	RerollsRemaining int                 `json:"rerollsRemaining"`
+	PendingUpgrade   bool                `json:"pendingUpgrade"`
+	ActiveAbilityIDs []string            `json:"activeAbilityIds"`
+	ActiveAbilities  []PlayerAbilityView `json:"activeAbilities"`
+	UltimateCooldown float32             `json:"ultimateCooldown"`
+	UltimateMaxCd    float32             `json:"ultimateMaxCd"`
+	UltimateTitle    string              `json:"ultimateTitle"`
+	UltimateIconID   string              `json:"ultimateIconId"`
 }
 
 type MonsterView struct {
@@ -112,6 +127,8 @@ type ProjectileView struct {
 	OwnerID  string  `json:"ownerId"`
 	X        float32 `json:"x"`
 	Y        float32 `json:"y"`
+	Vx       float32 `json:"vx"`
+	Vy       float32 `json:"vy"`
 }
 
 type PickupView struct {

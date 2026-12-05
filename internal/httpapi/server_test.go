@@ -229,6 +229,9 @@ func TestCORSPreflightAndMultiplayerFlowWithSettlementCallback(t *testing.T) {
 	if w1.Snapshot == nil || w1.Snapshot.TeamThemeCombatBonus != 0 || w1.Snapshot.RoomThemeID != "theme_spring_golden_courtyard" {
 		t.Fatalf("unexpected shared theme snapshot: %+v", w1.Snapshot)
 	}
+	if len(w1.Snapshot.Players) != 1 || len(w1.Snapshot.Players[0].ActiveAbilities) == 0 || w1.Snapshot.Players[0].UltimateTitle == "" {
+		t.Fatalf("expected starter activeAbilities and ultimate metadata in welcome snapshot: %+v", w1.Snapshot.Players)
+	}
 
 	ws2 := dialTestWS(t, ts.URL+"/ws/battle?roomId=room_coop_001&playerId=player_2&ticket="+tok2)
 	defer ws2.Close()
@@ -237,9 +240,10 @@ func TestCORSPreflightAndMultiplayerFlowWithSettlementCallback(t *testing.T) {
 		t.Fatalf("expected 2 players in co-op room, got %+v", w2)
 	}
 
-	// 4. 玩家 1 发送移动指令 + 联机表情，验证多人快照同步与断线重连
+	// 4. 玩家 1 发送移动指令 + 本命符法大招 + 联机表情，验证多人快照同步与断线重连
 	ws1.SendJSON(t, protocol.ClientMessage{Type: "input", Seq: 1, MoveX: 1, MoveY: 0})
-	ws1.SendJSON(t, protocol.ClientMessage{Type: "emote", Seq: 2, EmoteID: "emote_spring_lantern"})
+	ws1.SendJSON(t, protocol.ClientMessage{Type: "cast_ultimate", Seq: 2})
+	ws1.SendJSON(t, protocol.ClientMessage{Type: "emote", Seq: 3, EmoteID: "emote_spring_lantern"})
 
 	// 断线后使用 ReconnectToken 重连
 	ws1.Close()

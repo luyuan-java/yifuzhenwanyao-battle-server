@@ -121,14 +121,15 @@ type playerState struct {
 	rerollsRemaining  int
 	pendingOffer      *protocol.UpgradeOfferView
 	offerCounter      int64
-	upgradeLevels     map[string]int
-	attackCooldownSec float32
-	damageMult        float32
-	cooldownMult      float32
-	extraProjectiles  int
-	aoeRadiusBonus    float32
-	lifestealPerKill  int
-	sink              *ClientSink
+	upgradeLevels       map[string]int
+	attackCooldownSec   float32
+	ultimateCooldownSec float32
+	damageMult          float32
+	cooldownMult        float32
+	extraProjectiles    int
+	aoeRadiusBonus      float32
+	lifestealPerKill    int
+	sink                *ClientSink
 }
 
 type monsterState struct {
@@ -524,6 +525,8 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 		if !r.settled {
 			r.settleMatch("extracted")
 		}
+	case "cast_ultimate":
+		r.castPlayerUltimate(p)
 	case "emote":
 		if msg.EmoteID != "" {
 			r.broadcast(protocol.ServerEnvelope{
@@ -581,6 +584,22 @@ func (r *BattleRoom) stepSimulation() {
 		return
 	}
 	r.tick++
+
+	// 当全部存活在线玩家都在升级选卡时暂缓战斗演算，避免单人/全队读卡时被妖魔围殴秒杀
+	if r.allAlivePlayersPickingUpgrade() {
+		if r.tick%2 == 0 {
+			snap := r.buildSnapshot()
+			r.broadcast(protocol.ServerEnvelope{
+				Type:         "snapshot",
+				ServerTimeMs: time.Now().UnixMilli(),
+				MatchID:      r.matchID,
+				RoomID:       r.roomID,
+				Snapshot:     &snap,
+			})
+		}
+		return
+	}
+
 	r.elapsedSec += tickDeltaSec
 
 	// 1. 更新波次推进（正常 8 波，每波 22 秒；第 8 波击败首领弹出胜利/无尽二选一）
@@ -680,10 +699,73 @@ func (r *BattleRoom) stepPlayers() {
 		p.y = clampFloat(p.y+dy, -arenaHalfBound, arenaHalfBound)
 
 		// 自动施放道家武器（向最近妖魔发射符法弹体）
+		if p.ultimateCooldownSec > 0 {
+			p.ultimateCooldownSec = float32(math.Max(0, float64(p.ultimateCooldownSec-tickDeltaSec)))
+		}
 		p.attackCooldownSec -= tickDeltaSec
 		if p.attackCooldownSec <= 0 && len(r.monsters) > 0 {
 			r.firePlayerWeapons(p)
-			p.attackCooldownSec = 0.72 * p.cooldownMult
+			p.attackCooldownSec = 0.62 * p.cooldownMult
+		}
+	}
+}
+
+func (r *BattleRoom) allAlivePlayersPickingUpgrade() bool {
+	alive := 0
+	for _, p := range r.players {
+		if p.downed {
+			continue
+		}
+		alive++
+		if p.pendingOffer == nil {
+			return false
+		}
+	}
+	return alive > 0
+}
+
+func heroUltimateMeta(heroID string) (title, iconID, spriteID string) {
+	switch heroID {
+	case "hero_lingyi":
+		return "回春甘露阵", "abilities__icon_gourd", "abilities__icon_gourd"
+	case "hero_leixiu":
+		return "九霄天雷诀", "abilities__icon_thunder", "abilities__icon_thunder"
+	default:
+		return "万剑镇妖符", "abilities__icon_sword", "combat__weapon_sword"
+	}
+}
+
+func (r *BattleRoom) castPlayerUltimate(p *playerState) {
+	if r.settled || p.downed || p.ultimateCooldownSec > 0 {
+		return
+	}
+	p.ultimateCooldownSec = 8.0
+	_, _, sprite := heroUltimateMeta(p.heroID)
+	dmg := int(float32(28+r.teamLevel*6) * p.damageMult)
+	const burstCount = 8
+	const speed = float32(11.5)
+	for i := 0; i < burstCount; i++ {
+		ang := float64(i) * (2.0 * math.Pi / float64(burstCount))
+		r.nextEntityID++
+		r.projectiles = append(r.projectiles, &projectileState{
+			entityID: r.nextEntityID,
+			ownerID:  p.playerID,
+			spriteID: sprite,
+			x:        p.x,
+			y:        p.y,
+			vx:       float32(math.Cos(ang)) * speed,
+			vy:       float32(math.Sin(ang)) * speed,
+			damage:   dmg,
+			radius:   1.05 + p.aoeRadiusBonus,
+			ttlSec:   1.35,
+		})
+	}
+	p.hp = minInt(p.maxHp, p.hp+14)
+	if p.heroID == "hero_lingyi" {
+		for _, ally := range r.players {
+			if !ally.downed && ally.playerID != p.playerID {
+				ally.hp = minInt(ally.maxHp, ally.hp+18)
+			}
 		}
 	}
 }
@@ -1079,6 +1161,16 @@ func (r *BattleRoom) settleMatch(result string) {
 		Players:            rows,
 	}
 
+	// 结算前先同步最后一帧真实快照，避免客户端血条停留在战败前的旧数值
+	finalSnap := r.buildSnapshot()
+	r.broadcast(protocol.ServerEnvelope{
+		Type:         "snapshot",
+		ServerTimeMs: time.Now().UnixMilli(),
+		MatchID:      r.matchID,
+		RoomID:       r.roomID,
+		Snapshot:     &finalSnap,
+	})
+
 	r.broadcast(protocol.ServerEnvelope{
 		Type:         "settlement",
 		ServerTimeMs: time.Now().UnixMilli(),
@@ -1134,6 +1226,34 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			abilities = append(abilities, id)
 		}
 		sort.Strings(abilities)
+
+		maxAttackCd := float32(0.62) * p.cooldownMult
+		if maxAttackCd < 0.1 {
+			maxAttackCd = 0.1
+		}
+		atkRatio := clampFloat(p.attackCooldownSec/maxAttackCd, 0, 1)
+		activeDetails := make([]protocol.PlayerAbilityView, 0, len(p.upgradeLevels))
+		for _, spec := range UpgradePool {
+			lvl := p.upgradeLevels[spec.ID]
+			if lvl <= 0 {
+				continue
+			}
+			cdRatio := float32(0)
+			if spec.Category == "weapon" {
+				cdRatio = atkRatio
+			}
+			activeDetails = append(activeDetails, protocol.PlayerAbilityView{
+				AbilityID:     spec.ID,
+				Title:         spec.Title,
+				IconID:        spec.IconID,
+				Category:      spec.Category,
+				Level:         lvl,
+				MaxLevel:      spec.MaxLevel,
+				CooldownRatio: cdRatio,
+			})
+		}
+		ultTitle, ultIcon, _ := heroUltimateMeta(p.heroID)
+
 		players = append(players, protocol.PlayerView{
 			PlayerID:         p.playerID,
 			Nickname:         p.nickname,
@@ -1153,6 +1273,11 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			RerollsRemaining: p.rerollsRemaining,
 			PendingUpgrade:   p.pendingOffer != nil,
 			ActiveAbilityIDs: abilities,
+			ActiveAbilities:  activeDetails,
+			UltimateCooldown: p.ultimateCooldownSec,
+			UltimateMaxCd:    8.0,
+			UltimateTitle:    ultTitle,
+			UltimateIconID:   ultIcon,
 		})
 	}
 	monsters := make([]protocol.MonsterView, 0, len(r.monsters))
@@ -1177,6 +1302,8 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			OwnerID:  pr.ownerID,
 			X:        pr.x,
 			Y:        pr.y,
+			Vx:       pr.vx,
+			Vy:       pr.vy,
 		})
 	}
 	pickups := make([]protocol.PickupView, 0, len(r.pickups))
