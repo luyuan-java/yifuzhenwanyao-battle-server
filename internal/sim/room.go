@@ -225,8 +225,8 @@ type BattleRoom struct {
 
 func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSettled func(roomID string)) *BattleRoom {
 	maxP := req.MaxPlayers
-	if maxP <= 0 || maxP > 4 {
-		maxP = 4
+	if maxP <= 0 || maxP > 5 {
+		maxP = 5
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -409,7 +409,7 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 	} else {
 		spec := ResolveHero(claims.HeroID)
 		idx := len(r.playerOrder)
-		spawnAngle := float64(idx) * (math.Pi / 2.0)
+		spawnAngle := float64(idx) * (2.0 * math.Pi / float64(maxInt(1, r.maxPlayers)))
 		p = &playerState{
 			playerID:         claims.PlayerID,
 			nickname:         claims.Nickname,

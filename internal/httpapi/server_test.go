@@ -193,7 +193,7 @@ func TestCORSPreflightAndMultiplayerFlowWithSettlementCallback(t *testing.T) {
 		MatchID:          "match_coop_001",
 		RoomID:           "room_coop_001",
 		Mode:             "coop",
-		MaxPlayers:       4,
+		MaxPlayers:       5,
 		Affixes:          []string{"affix_festive_bounty", "affix_swift_wind"},
 		RoomThemeID:      "theme_spring_golden_courtyard",
 		SharedByPlayerID: "player_1",

@@ -86,7 +86,7 @@ func (m *RoomManager) GetOrCreateFromTicket(claims ticket.BattleClaims) *BattleR
 		MatchID:          claims.MatchID,
 		RoomID:           claims.RoomID,
 		Mode:             "coop",
-		MaxPlayers:       4,
+		MaxPlayers:       5,
 		Affixes:          claims.Affixes,
 		RoomThemeID:      claims.RoomThemeID,
 		SharedByPlayerID: claims.SharedByPlayerID,
