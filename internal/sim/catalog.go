@@ -234,11 +234,22 @@ func FindUpgrade(id string) (UpgradeSpec, bool) {
 }
 
 func BuildUpgradeCards(levels map[string]int, seed int64) []protocol.UpgradeCardView {
+	// 与客户端 4 个道法槽对齐：已持满 4 把武器后只刷已有武器升级或心法，提高合成 Lv.5 超武概率
+	ownedWeapons := 0
+	for _, u := range UpgradePool {
+		if u.Category == "weapon" && levels[u.ID] > 0 {
+			ownedWeapons++
+		}
+	}
 	var eligible []UpgradeSpec
 	for _, u := range UpgradePool {
-		if levels[u.ID] < u.MaxLevel {
-			eligible = append(eligible, u)
+		if levels[u.ID] >= u.MaxLevel {
+			continue
 		}
+		if u.Category == "weapon" && levels[u.ID] == 0 && ownedWeapons >= 4 {
+			continue
+		}
+		eligible = append(eligible, u)
 	}
 	if len(eligible) == 0 {
 		eligible = append(eligible, UpgradePool[:3]...)
