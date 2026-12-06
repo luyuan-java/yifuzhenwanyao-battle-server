@@ -6,7 +6,7 @@ package protocol
 type CreateSessionRequest struct {
 	MatchID            string   `json:"matchId"`
 	RoomID             string   `json:"roomId"`
-	Mode               string   `json:"mode"` // "coop" | "solo" | "endless"
+	Mode               string   `json:"mode"` // "coop" | "solo" | "endless" | "duel_1v1" | "doufa"
 	MaxPlayers         int      `json:"maxPlayers"`
 	Affixes            []string `json:"affixes"`
 	RoomThemeID        string   `json:"roomThemeId"`
@@ -71,6 +71,38 @@ type BattleSnapshot struct {
 	Projectiles      []ProjectileView `json:"projectiles"`
 	Pickups          []PickupView     `json:"pickups"`
 	Shrines          []ShrineView     `json:"shrines"`
+	// 模式与阵营：合作模式只用下标 0；演武/斗法按玩家 Team 取各自队伍修为/比分/灵气
+	Mode         string     `json:"mode"`
+	TimeLimitSec float32    `json:"timeLimitSec"`
+	TeamLevels   []int      `json:"teamLevels"`
+	TeamXps      []int      `json:"teamXps"`
+	TeamNextXps  []int      `json:"teamNextXps"`
+	TeamScores   []int      `json:"teamScores"`
+	TeamGauges   []int      `json:"teamGauges"`
+	Zones        []ZoneView `json:"zones"`
+}
+
+// ZoneView 地面法阵/火场/灵露圈/Boss 红圈预警（WarnRemaining>0 表示预警中，尚未生效）。
+type ZoneView struct {
+	EntityID      int64   `json:"entityId"`
+	Kind          string  `json:"kind"` // "thunder" | "fire" | "heal" | "bagua" | "boss_slam"
+	OwnerID       string  `json:"ownerId"`
+	Team          int     `json:"team"`
+	Hostile       bool    `json:"hostile"`
+	X             float32 `json:"x"`
+	Y             float32 `json:"y"`
+	Radius        float32 `json:"radius"`
+	WarnRemaining float32 `json:"warnRemaining"`
+	TtlRemaining  float32 `json:"ttlRemaining"`
+}
+
+// RelicView 局内法宝槽（仅本局生效，0 局外数值）。
+type RelicView struct {
+	Slot        string `json:"slot"`
+	RelicID     string `json:"relicId"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	IconID      string `json:"iconId"`
 }
 
 type PlayerAbilityView struct {
@@ -81,6 +113,7 @@ type PlayerAbilityView struct {
 	Level         int     `json:"level"`
 	MaxLevel      int     `json:"maxLevel"`
 	CooldownRatio float32 `json:"cooldownRatio"`
+	Evolved       bool    `json:"evolved"`
 }
 
 type PlayerView struct {
@@ -108,6 +141,8 @@ type PlayerView struct {
 	UltimateMaxCd    float32             `json:"ultimateMaxCd"`
 	UltimateTitle    string              `json:"ultimateTitle"`
 	UltimateIconID   string              `json:"ultimateIconId"`
+	Team             int                 `json:"team"`
+	Relics           []RelicView         `json:"relics"`
 }
 
 type MonsterView struct {
@@ -120,6 +155,9 @@ type MonsterView struct {
 	FacingLeft bool    `json:"facingLeft"`
 	Hp         int     `json:"hp"`
 	MaxHp      int     `json:"maxHp"`
+	Behavior   string  `json:"behavior"`
+	WindingUp  bool    `json:"windingUp"`
+	Elite      bool    `json:"elite"`
 }
 
 type ProjectileView struct {
@@ -131,6 +169,7 @@ type ProjectileView struct {
 	Y         float32 `json:"y"`
 	Vx        float32 `json:"vx"`
 	Vy        float32 `json:"vy"`
+	Hostile   bool    `json:"hostile"`
 }
 
 type PickupView struct {
@@ -186,12 +225,16 @@ type PlayerSettlementRow struct {
 	PassXpEarned     int    `json:"passXpEarned"`
 	FestiveCoins     int    `json:"festiveCoins"`
 	IsMvp            bool   `json:"isMvp"`
+	Team             int    `json:"team"`
+	Won              bool   `json:"won"`
 }
 
 type SettlementSummary struct {
 	MatchID            string                `json:"matchId"`
 	RoomID             string                `json:"roomId"`
-	Result             string                `json:"result"` // "victory" | "extracted" | "defeat"
+	Result             string                `json:"result"` // "victory" | "extracted" | "defeat" | "pvp_finished"
+	Mode               string                `json:"mode"`
+	WinnerTeam         int                   `json:"winnerTeam"` // PvP 胜方阵营；-1 平局或非 PvP
 	WavesCleared       int                   `json:"wavesCleared"`
 	DurationSec        int                   `json:"durationSec"`
 	EndlessModeReached bool                  `json:"endlessModeReached"`

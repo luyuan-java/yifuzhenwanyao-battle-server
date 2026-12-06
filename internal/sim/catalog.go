@@ -22,6 +22,95 @@ type MonsterSpec struct {
 	TouchDmg   int
 	XpValue    int
 	CoinValue  int
+	// Behavior 行为原型：""(近战蜂拥) | "ranged"(保持距离吐慢速法球) | "dasher"(蓄力冲锋) | "buffer"(治疗周围妖魔) | "splitter"(死后分裂)
+	Behavior string
+}
+
+// RelicSpec 局内法宝（4 槽：头冠/道袍/佩玉/法器），仅局内生效、局局可换，严禁局外数值养成。
+type RelicSpec struct {
+	ID          string
+	Slot        string // "crown" | "robe" | "jade" | "artifact"
+	Title       string
+	Description string
+	IconID      string
+}
+
+var RelicSlots = []string{"crown", "robe", "jade", "artifact"}
+
+var RelicCatalog = []RelicSpec{
+	{ID: "relic_zijin_crown", Slot: "crown", Title: "紫金冠", Description: "符法伤害 +15%", IconID: "preserved-ui__badge_lotus"},
+	{ID: "relic_wuxing_bag", Slot: "crown", Title: "五行乾坤袋", Description: "队内每种不同英雄使施法冷却 -4%", IconID: "preserved-ui__icon_gourd"},
+	{ID: "relic_bagua_robe", Slot: "robe", Title: "八卦道袍", Description: "最大气血 +30", IconID: "preserved-ui__icon_pavilion"},
+	{ID: "relic_red_mirror", Slot: "robe", Title: "红绸护心镜", Description: "拉起倒地队友速度翻倍", IconID: "preserved-ui__badge_compass"},
+	{ID: "relic_gold_toad", Slot: "jade", Title: "聚宝金蟾佩", Description: "拾取范围 +1.5", IconID: "preserved-ui__reward_coin_tile"},
+	{ID: "relic_yuheng_jade", Slot: "jade", Title: "玉衡佩", Description: "移动速度 +10%", IconID: "preserved-ui__icon_boots"},
+	{ID: "relic_taiji_charm", Slot: "artifact", Title: "太极替身符", Description: "致命伤时免死并回复 30% 气血（30 秒冷却）", IconID: "preserved-ui__badge_taiji"},
+	{ID: "relic_bronze_mirror", Slot: "artifact", Title: "镇妖铜镜", Description: "受到近身攻击时反震 12 点伤害", IconID: "preserved-ui__icon_talisman"},
+}
+
+func FindRelic(id string) (RelicSpec, bool) {
+	for _, r := range RelicCatalog {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return RelicSpec{}, false
+}
+
+// EvolutionSpec 满级超武：武器 Lv.5 + 对应心法 ≥1 级自动飞升。
+type EvolutionSpec struct {
+	WeaponID  string
+	PassiveID string
+	Title     string
+}
+
+var Evolutions = []EvolutionSpec{
+	{WeaponID: "weapon_sword", PassiveID: "passive_cooldown", Title: "万剑归宗"},
+	{WeaponID: "weapon_thunder", PassiveID: "passive_aoe", Title: "九霄雷海"},
+	{WeaponID: "weapon_gourd", PassiveID: "passive_lifesteal", Title: "回春甘露"},
+	{WeaponID: "weapon_dagger", PassiveID: "passive_proj_count", Title: "寒星万刃"},
+	{WeaponID: "weapon_shuriken", PassiveID: "passive_speed", Title: "八卦天罡"},
+	{WeaponID: "weapon_book", PassiveID: "passive_protection", Title: "太上镇妖箓"},
+	{WeaponID: "weapon_molotov", PassiveID: "passive_damage", Title: "三昧真火"},
+}
+
+// EvolvedTitle 返回已飞升的超武名称（未满足条件返回空串）。
+func EvolvedTitle(weaponID string, levels map[string]int) string {
+	for _, e := range Evolutions {
+		if e.WeaponID == weaponID && levels[weaponID] >= 5 && levels[e.PassiveID] >= 1 {
+			return e.Title
+		}
+	}
+	return ""
+}
+
+// 对局模式
+const (
+	ModeCoop  = "coop"
+	ModeSolo  = "solo"
+	ModeDuel  = "duel_1v1" // 1v1 好友演武（直接对战，无妖魔）
+	ModeDoufa = "doufa"    // 2v2~5v5 镇妖斗法（PvPvE 刷怪竞速 + 空投精英干扰）
+)
+
+func IsPvpMode(mode string) bool { return mode == ModeDuel || mode == ModeDoufa }
+
+// ModeMaxPlayers 返回模式人数上限。
+func ModeMaxPlayers(mode string, requested int) int {
+	switch mode {
+	case ModeDuel:
+		return 2
+	case ModeDoufa:
+		if requested < 2 || requested > 10 {
+			return 10
+		}
+		return requested
+	case ModeSolo:
+		return 1
+	}
+	if requested <= 0 || requested > 5 {
+		return 5
+	}
+	return requested
 }
 
 // UpgradeSpec 定义 16 项真实局内可玩符法/被动（对齐 DaoArtCatalog 技能图标）。
@@ -89,12 +178,12 @@ var HeroCatalog = map[string]HeroSpec{
 }
 
 var NormalMonsters = []MonsterSpec{
-	{ActorID: "orig_mob01", Name: "青符灵", BaseHp: 24, MoveSpeed: 1.9, TouchDmg: 8, XpValue: 12, CoinValue: 2},
 	{ActorID: "orig_mob02", Name: "苔玉小魁", BaseHp: 34, MoveSpeed: 1.65, TouchDmg: 10, XpValue: 15, CoinValue: 3},
-	{ActorID: "orig_mob03", Name: "灯芯小魅", BaseHp: 22, MoveSpeed: 2.35, TouchDmg: 9, XpValue: 14, CoinValue: 3},
 	{ActorID: "orig_mob04", Name: "竹甲小妖", BaseHp: 44, MoveSpeed: 1.75, TouchDmg: 12, XpValue: 18, CoinValue: 4},
-	{ActorID: "orig_mob05", Name: "桃木小傀", BaseHp: 52, MoveSpeed: 1.85, TouchDmg: 13, XpValue: 20, CoinValue: 4},
-	{ActorID: "orig_mob06", Name: "玄甲山魈", BaseHp: 68, MoveSpeed: 1.55, TouchDmg: 16, XpValue: 24, CoinValue: 5},
+	{ActorID: "orig_mob01", Name: "青符灵", BaseHp: 24, MoveSpeed: 1.9, TouchDmg: 8, XpValue: 12, CoinValue: 2, Behavior: "ranged"},
+	{ActorID: "orig_mob03", Name: "灯芯小魅", BaseHp: 22, MoveSpeed: 2.35, TouchDmg: 9, XpValue: 14, CoinValue: 3, Behavior: "dasher"},
+	{ActorID: "orig_mob05", Name: "桃木小傀", BaseHp: 52, MoveSpeed: 1.85, TouchDmg: 13, XpValue: 20, CoinValue: 4, Behavior: "buffer"},
+	{ActorID: "orig_mob06", Name: "玄甲山魈", BaseHp: 68, MoveSpeed: 1.55, TouchDmg: 16, XpValue: 24, CoinValue: 5, Behavior: "splitter"},
 }
 
 var MiniBossSpec = MonsterSpec{
