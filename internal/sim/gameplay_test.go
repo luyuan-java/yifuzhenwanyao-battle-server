@@ -202,10 +202,29 @@ func TestRelicsMonsterBehaviorsBoundsAndStageBossRotation(t *testing.T) {
 			t.Fatalf("slot %d not filled correctly: %q", si, id)
 		}
 	}
+	// 4 槽装满凡品后，再开宝箱应为随机法宝升阶（凡→灵→宝→仙→鸿蒙）；全部满 5 阶才折算 +50 灵币
+	r.grantRandomRelic(p)
+	totalTiers := p.relicTiers[0] + p.relicTiers[1] + p.relicTiers[2] + p.relicTiers[3]
+	if totalTiers != 5 {
+		t.Fatalf("expected 5th chest to enhance one relic to tier 2 (total=5), got %d", totalTiers)
+	}
+	for si := 0; si < 4; si++ {
+		p.relicTiers[si] = 5
+	}
 	coins := p.coinsCollected
 	r.grantRandomRelic(p)
-	if p.coinsCollected != coins+30 {
-		t.Fatalf("full relic slots must convert to coins")
+	if p.coinsCollected != coins+50 {
+		t.Fatalf("all tier-5 relics must convert to +50 coins, got delta=%d", p.coinsCollected-coins)
+	}
+	// 局内云游道商灵币升品（100% 不掉级）
+	rForge := newTestRoom(t, ModeCoop, 5, "f")
+	fp := rForge.players["f"]
+	fp.coinsCollected = 200
+	if !rForge.upgradeRelicWithCoins(fp, "crown") || fp.relicTiers[0] != 1 {
+		t.Fatalf("expected empty crown slot purchase to tier 1")
+	}
+	if !rForge.upgradeRelicWithCoins(fp, "crown") || fp.relicTiers[0] != 2 {
+		t.Fatalf("expected crown slot coin upgrade to tier 2, got %d", fp.relicTiers[0])
 	}
 
 	// 太极替身符免死
@@ -256,5 +275,120 @@ func TestRelicsMonsterBehaviorsBoundsAndStageBossRotation(t *testing.T) {
 	r4.bossAction(stageBoss, r4.players["a"], 0)
 	if len(r4.zones) < 3 || len(r4.projectiles) < 9 || len(r4.pendingMonsters) < 3 {
 		t.Fatalf("stage boss 3-pattern rotation incomplete: zones=%d proj=%d summons=%d", len(r4.zones), len(r4.projectiles), len(r4.pendingMonsters))
+	}
+}
+
+func TestThreeNewBossesFormationsWeeklyAffixAndDaoxinRevivePersistence(t *testing.T) {
+	r := newTestRoom(t, ModeCoop, 5, "a", "b")
+	r.players["a"].x, r.players["a"].y = 2, 0
+	r.players["b"].x, r.players["b"].y = -2, 0
+	toad := r.newMonster(BossGoldToadSpec, 1, 5, 0, 0)
+	lantern := r.newMonster(BossLanternSpiritSpec, 1, 6, 0, 0)
+	lantern.hp = lantern.maxHp / 2
+	drake := r.newMonster(BossThunderDrakeSpec, 1, 7, 0, 0)
+	for round := 0; round < 3; round++ {
+		r.bossAction(toad, r.players["a"], 0)
+		r.bossAction(lantern, r.players["a"], 0)
+		r.bossAction(drake, r.players["a"], 0)
+	}
+	if len(r.zones) < 8 || len(r.projectiles) < 18 || len(r.pendingMonsters) < 4 {
+		t.Fatalf("3 new bosses must produce zones/projectiles/summons, got z=%d p=%d s=%d", len(r.zones), len(r.projectiles), len(r.pendingMonsters))
+	}
+	if lantern.hp <= lantern.maxHp/2 {
+		t.Fatalf("boss_lantern_spirit pattern 2 should self-heal")
+	}
+	if drake.windup <= 0 {
+		t.Fatalf("boss_thunder_drake pattern 2 should enter dash windup")
+	}
+	toad.hp = 0
+	r.onMonsterKilled(toad, "a")
+	hasMerchant := false
+	for _, sh := range r.shrines {
+		if sh.kind == "shrine_wandering_merchant" {
+			hasMerchant = true
+		}
+	}
+	if !hasMerchant {
+		t.Fatalf("killing mid-boss should spawn shrine_wandering_merchant")
+	}
+
+	reqCoop := protocol.CreateSessionRequest{MatchID: "m_form", RoomID: "r_form", Mode: ModeCoop, MaxPlayers: 5, FormationID: "formation_dizai", WeeklyAffixID: "wuxing_jin"}
+	rf := NewBattleRoom(reqCoop, "s", nil)
+	rf.Stop()
+	<-rf.stopped
+	rf.handleJoin(ticket.BattleClaims{RoomID: rf.roomID, PlayerID: "p1", Nickname: "p1", HeroID: "hero_daotong", PveForgeLevel: 10}, nil)
+	rf.handleJoin(ticket.BattleClaims{RoomID: rf.roomID, PlayerID: "p2", Nickname: "p2", HeroID: "hero_lingyi"}, nil)
+	p1 := rf.players["p1"]
+	if p1.pveForgeLevel != 10 || p1.maxHp <= 150 {
+		t.Fatalf("PvE coop must apply formation_dizai + PveForgeLevel=10, got forge=%d maxHp=%d", p1.pveForgeLevel, p1.maxHp)
+	}
+	p1.upgradeLevels["passive_daoxin_stack"] = 1
+	p1.daoxinStacks = 3
+	p1.downed = true
+	p1.hp = 0
+	rf.players["p2"].x, rf.players["p2"].y = p1.x, p1.y
+	for i := 0; i < 60 && p1.downed; i++ {
+		rf.stepPlayers()
+	}
+	if p1.downed || p1.daoxinStacks != 3 {
+		t.Fatalf("daoxinStacks must persist through revive, downed=%v stacks=%d", p1.downed, p1.daoxinStacks)
+	}
+}
+
+func TestRotationModesCloneGuardFurnaceAndPolarityDoufaFairPreset(t *testing.T) {
+	rc := NewBattleRoom(protocol.CreateSessionRequest{MatchID: "m_cl", RoomID: "r_cl", Mode: ModeSkillClone, MaxPlayers: 5, CloneWeaponID: "weapon_thunder"}, "s", nil)
+	rc.Stop()
+	<-rc.stopped
+	rc.handleJoin(ticket.BattleClaims{RoomID: rc.roomID, PlayerID: "c1", Nickname: "c1", HeroID: "hero_daotong", PveForgeLevel: 20}, nil)
+	if rc.players["c1"].upgradeLevels["weapon_thunder"] != 1 || rc.players["c1"].upgradeLevels["weapon_sword"] != 0 {
+		t.Fatalf("skill_clone must lock starter weapon to weapon_thunder, got %+v", rc.players["c1"].upgradeLevels)
+	}
+	if !rc.useFreePreset || rc.players["c1"].pveForgeLevel != 0 {
+		t.Fatalf("skill_clone must force useFreePreset=true and zero pveForgeLevel")
+	}
+	for _, card := range BuildUpgradeCardsForMode(rc.players["c1"].upgradeLevels, 7, rc.cloneWeaponID) {
+		if card.Category == "weapon" && card.UpgradeID != "weapon_thunder" {
+			t.Fatalf("skill_clone must not offer other weapons, got %s", card.UpgradeID)
+		}
+	}
+
+	rg := NewBattleRoom(protocol.CreateSessionRequest{MatchID: "m_gf", RoomID: "r_gf", Mode: ModeGuardFurnace, MaxPlayers: 5}, "s", nil)
+	rg.Stop()
+	<-rg.stopped
+	rg.handleJoin(ticket.BattleClaims{RoomID: rg.roomID, PlayerID: "g1", Nickname: "g1", HeroID: "hero_daotong"}, nil)
+	rg.players["g1"].x, rg.players["g1"].y = 10, 0
+	m := rg.newMonster(NormalMonsters[0], 1, 0.5, 0, 0)
+	m.touchCd = 0
+	rg.monsters = append(rg.monsters, m)
+	rg.stepMonsters()
+	if rg.furnaceHp >= rg.furnaceMaxHp {
+		t.Fatalf("monster near (0,0) must damage central furnace, hp=%d/%d", rg.furnaceHp, rg.furnaceMaxHp)
+	}
+	hpAfterHit := rg.furnaceHp
+	rg.pickups = append(rg.pickups, &pickupState{entityID: 9999, kind: "coin", x: 10, y: 0, value: 5})
+	rg.stepPickups()
+	if rg.furnaceHp <= hpAfterHit {
+		t.Fatalf("picking up coin in guard_furnace must heal furnace, before=%d after=%d", hpAfterHit, rg.furnaceHp)
+	}
+	rg.furnaceHp = 0
+	rg.stepSimulation()
+	if !rg.settled {
+		t.Fatalf("guard_furnace must settle when furnaceHp reaches 0")
+	}
+
+	rp := NewBattleRoom(protocol.CreateSessionRequest{MatchID: "m_pol", RoomID: "r_pol", Mode: ModePolarityDoufa, MaxPlayers: 10, ExpectedPlayerIDs: []string{"p1", "p2"}}, "s", nil)
+	rp.Stop()
+	<-rp.stopped
+	rp.handleJoin(ticket.BattleClaims{RoomID: rp.roomID, PlayerID: "p1", Nickname: "p1", HeroID: "hero_daotong", PveForgeLevel: 20}, nil)
+	rp.handleJoin(ticket.BattleClaims{RoomID: rp.roomID, PlayerID: "p2", Nickname: "p2", HeroID: "hero_leixiu", PveForgeLevel: 20}, nil)
+	if rp.polarity != "yang" || !rp.useFreePreset || rp.players["p1"].pveForgeLevel != 0 {
+		t.Fatalf("polarity_doufa must start yang with fair preset, got pol=%s fair=%v forge=%d", rp.polarity, rp.useFreePreset, rp.players["p1"].pveForgeLevel)
+	}
+	for i := 0; i < 510 && !rp.settled; i++ {
+		clearOffers(rp)
+		rp.stepSimulation()
+	}
+	if rp.polarity != "yin" {
+		t.Fatalf("polarity_doufa must flip to yin after 25s, got %s", rp.polarity)
 	}
 }

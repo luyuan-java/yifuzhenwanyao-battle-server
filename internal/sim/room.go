@@ -141,10 +141,15 @@ type playerState struct {
 	lifestealPerKill    int
 	team                int
 	relics              [4]string // 按 RelicSlots 顺序：头冠/道袍/佩玉/法器
+	relicTiers          [4]int    // 每槽 1..5 阶（凡/灵/宝/仙/鸿蒙）
 	pickupRadius        float32
 	reviveSpeedMult     float32
 	thorns              int
 	cheatDeathCd        float32
+	daoxinStacks        int     // 道心叠浪层数（0..5，复活保留）
+	daoxinKills         int
+	pveForgeLevel       int     // 仅 PvE 生效的免费炼器总阶数（公平局归零）
+	regenAccum          float32
 	volley              int
 	sink                *ClientSink
 }
@@ -156,6 +161,18 @@ func (p *playerState) hasRelic(id string) bool {
 		}
 	}
 	return false
+}
+
+func (p *playerState) relicTier(id string) int {
+	for i, r := range p.relics {
+		if r == id {
+			if p.relicTiers[i] < 1 {
+				return 1
+			}
+			return p.relicTiers[i]
+		}
+	}
+	return 0
 }
 
 type monsterState struct {
@@ -175,6 +192,7 @@ type monsterState struct {
 	dashVy     float32
 	pattern    int
 	elite      bool
+	regenAccum float32
 }
 
 // zoneState 地面法阵：先预警 warnSec，再生效；pulseSec>0 为持续脉冲，否则单次爆发。
@@ -286,6 +304,15 @@ type BattleRoom struct {
 	playerSpeedMult  float32
 	monsterHpMult    float32
 	earlyBoss        bool
+	formation        FormationSpec
+	weeklyAffix      WeeklyWuxingSpec
+	cloneWeaponID    string
+	furnaceHp        int
+	furnaceMaxHp     int
+	polarity         string
+	polarityAccum    float32
+	resonanceAccum   float32
+	useFreePreset    bool
 	players          map[string]*playerState
 	playerOrder      []string
 	monsters         []*monsterState
@@ -305,6 +332,8 @@ func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSet
 	phase := "running"
 	wave := 1
 	var timeLimit float32
+	var furnaceHp, furnaceMaxHp int
+	polarity := ""
 	switch mode {
 	case ModeDuel:
 		timeLimit = duelTimeLimit
@@ -313,6 +342,21 @@ func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSet
 	case ModeDoufa:
 		timeLimit = doufaTimeLimit
 		phase = "waiting_opponent"
+	case ModePolarityDoufa:
+		timeLimit = doufaTimeLimit
+		phase = "waiting_opponent"
+		polarity = "yang"
+	case ModeGuardFurnace:
+		timeLimit = 180.0
+		furnaceHp = 1000
+		furnaceMaxHp = 1000
+	}
+	now := time.Now()
+	formation := ResolveFormation(req.FormationID)
+	weekly := ResolveWeeklyWuxing(req.WeeklyAffixID, now)
+	cloneWeapon := ""
+	if mode == ModeSkillClone {
+		cloneWeapon = ResolveCloneWeapon(req.CloneWeaponID, now)
 	}
 	theme := req.RoomThemeID
 	if theme == "" {
@@ -352,8 +396,18 @@ func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSet
 		rewardMult:       1.0,
 		playerSpeedMult:  1.0,
 		monsterHpMult:    1.0,
+		formation:        formation,
+		weeklyAffix:      weekly,
+		cloneWeaponID:    cloneWeapon,
+		furnaceHp:        furnaceHp,
+		furnaceMaxHp:     furnaceMaxHp,
+		polarity:         polarity,
+		useFreePreset:    IsFairPresetMode(mode),
 		players:          make(map[string]*playerState),
-		rngState:         uint64(time.Now().UnixNano()) | 1,
+		rngState:         uint64(now.UnixNano()) | 1,
+	}
+	if !IsPvpMode(mode) && weekly.ID == "wuxing_huo" {
+		r.earlyBoss = true
 	}
 	for _, afID := range affixes {
 		if spec, ok := AffixCatalog[afID]; ok {
@@ -519,7 +573,7 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 		switch r.mode {
 		case ModeDuel:
 			sx = float32(team*2-1) * 6
-		case ModeDoufa:
+		case ModeDoufa, ModePolarityDoufa:
 			slot := r.teamMemberCount(team)
 			ang := float64(slot) * (2.0 * math.Pi / 5.0)
 			sx = r.teamCenterX(team) + float32(math.Cos(ang)*1.6)
@@ -528,6 +582,37 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			spawnAngle := float64(idx) * (2.0 * math.Pi / float64(maxInt(1, r.maxPlayers)))
 			sx = float32(math.Cos(spawnAngle) * 1.6)
 			sy = float32(math.Sin(spawnAngle) * 1.6)
+		}
+		starterWeapon := spec.StarterUpgrade
+		if r.cloneWeaponID != "" {
+			starterWeapon = r.cloneWeaponID // 万法同源：全员同法宝开局
+		}
+		baseHp := int(math.Round(float64(spec.BaseMaxHp) * float64(r.formation.MaxHpMult)))
+		if baseHp < 50 {
+			baseHp = 50
+		}
+		dmgMult := r.formation.DamageMult
+		cdMult := r.formation.CooldownMul
+		aoeBonus := float32(0)
+		thorns := 0
+		if !IsPvpMode(r.mode) {
+			switch r.weeklyAffix.ID {
+			case "wuxing_jin":
+				dmgMult *= 1.15
+			case "wuxing_shui":
+				cdMult *= 0.85
+				aoeBonus += 0.25
+			case "wuxing_tu":
+				baseHp += 25
+				thorns += 10
+			}
+		}
+		// 免费 PvE 炼器台阶数仅在非公平预设 PvE 局生效；PvP 与克隆轮换局强制归零（use_free_preset=true）
+		appliedForge := 0
+		if !r.useFreePreset && claims.PveForgeLevel > 0 {
+			appliedForge = minInt(20, claims.PveForgeLevel)
+			dmgMult += float32(appliedForge) * 0.02
+			baseHp += appliedForge * 3
 		}
 		p = &playerState{
 			playerID:         claims.PlayerID,
@@ -538,16 +623,19 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			x:                sx,
 			y:                sy,
 			team:             team,
-			pickupRadius:     2.2,
-			reviveSpeedMult:  1.0,
-			hp:               spec.BaseMaxHp,
-			maxHp:            spec.BaseMaxHp,
-			moveSpeed:        spec.MoveSpeed * r.playerSpeedMult,
+			pickupRadius:     2.2 + r.formation.PickupBonus,
+			reviveSpeedMult:  r.formation.ReviveMult,
+			hp:               baseHp,
+			maxHp:            baseHp,
+			moveSpeed:        spec.MoveSpeed * r.playerSpeedMult * r.formation.SpeedMult,
 			connected:        true,
 			rerollsRemaining: 2,
-			upgradeLevels:    map[string]int{spec.StarterUpgrade: 1},
-			damageMult:       1.0,
-			cooldownMult:     1.0,
+			upgradeLevels:    map[string]int{starterWeapon: 1},
+			damageMult:       dmgMult,
+			cooldownMult:     float32(math.Max(0.40, float64(cdMult))),
+			aoeRadiusBonus:   aoeBonus,
+			thorns:           thorns,
+			pveForgeLevel:    appliedForge,
 			sink:             sink,
 		}
 		if p.nickname == "" {
@@ -617,7 +705,7 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 		if p.pendingOffer != nil && p.rerollsRemaining > 0 {
 			p.rerollsRemaining--
 			p.offerCounter++
-			cards := BuildUpgradeCards(p.upgradeLevels, int64(r.tick)+p.offerCounter*31)
+			cards := BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
 			p.pendingOffer.RerollsRemaining = p.rerollsRemaining
 			p.pendingOffer.Choices = cards
 			r.sendToPlayer(p, protocol.ServerEnvelope{
@@ -628,6 +716,10 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 				PlayerID:     p.playerID,
 				UpgradeOffer: p.pendingOffer,
 			})
+		}
+	case "upgrade_relic":
+		if r.upgradeRelicWithCoins(p, msg.UpgradeID) {
+			r.broadcastSnapshot()
 		}
 	case "skip_upgrade":
 		if p.pendingOffer != nil {
@@ -657,7 +749,7 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 				} else {
 					r.settlePvp(1 - p.team)
 				}
-			case ModeDoufa:
+			case ModeDoufa, ModePolarityDoufa:
 				if r.phase == "waiting_opponent" {
 					r.settlePvp(-1)
 				} else {
@@ -773,6 +865,24 @@ func (r *BattleRoom) stepSimulation() {
 		}
 	}
 
+	// 1b. 全队每 20 秒触发五行共鸣波 + 阴阳易势每 25 秒切换阳/阴极
+	r.resonanceAccum += tickDeltaSec
+	if r.resonanceAccum >= 20.0 {
+		r.resonanceAccum -= 20.0
+		r.triggerWuxingResonance()
+	}
+	if r.mode == ModePolarityDoufa {
+		r.polarityAccum += tickDeltaSec
+		if r.polarityAccum >= 25.0 {
+			r.polarityAccum -= 25.0
+			if r.polarity == "yang" {
+				r.polarity = "yin"
+			} else {
+				r.polarity = "yang"
+			}
+		}
+	}
+
 	// 2. 更新玩家移动、倒地队友互救与自动施放道家符法
 	r.stepPlayers()
 
@@ -826,6 +936,16 @@ func (r *BattleRoom) stepSimulation() {
 			return
 		}
 	} else {
+		if r.mode == ModeGuardFurnace {
+			if r.furnaceHp <= 0 {
+				r.settleMatch("defeat")
+				return
+			}
+			if r.timeLimitSec > 0 && r.elapsedSec >= r.timeLimitSec {
+				r.settleMatch("victory")
+				return
+			}
+		}
 		aliveCount := 0
 		for _, p := range r.players {
 			if !p.downed {
@@ -886,7 +1006,7 @@ func (r *BattleRoom) broadcastSnapshot() {
 }
 
 func (r *BattleRoom) teamCenterX(team int) float32 {
-	if r.mode == ModeDoufa {
+	if IsDoufaMode(r.mode) {
 		return float32(team*2-1) * doufaTeamGapX
 	}
 	return 0
@@ -969,6 +1089,9 @@ func (r *BattleRoom) stepPlayers() {
 					p.hp = maxInt(1, p.maxHp/2)
 					if helper != nil {
 						helper.revivesAssisted++
+						if helper.upgradeLevels["passive_daoxin_stack"] > 0 && helper.daoxinStacks < 5 {
+							helper.daoxinStacks++ // 扶起队友直接叠加 1 层道心（复活者自身层数也完整保留）
+						}
 					}
 				}
 			} else if p.reviveProgress > 0 {
@@ -987,6 +1110,20 @@ func (r *BattleRoom) stepPlayers() {
 		p.x, p.y = r.clampToTeamArena(p.team, p.x+dx, p.y+dy)
 		if p.cheatDeathCd > 0 {
 			p.cheatDeathCd -= tickDeltaSec
+		}
+		// 云垂阵与木·灵脉涤尘周周期回血
+		if r.formation.RegenPer4s > 0 || (!IsPvpMode(r.mode) && r.weeklyAffix.ID == "wuxing_mu") {
+			p.regenAccum += tickDeltaSec
+			interval := float32(4.0)
+			healAmt := r.formation.RegenPer4s
+			if !IsPvpMode(r.mode) && r.weeklyAffix.ID == "wuxing_mu" {
+				interval = 3.0
+				healAmt += 3
+			}
+			if p.regenAccum >= interval {
+				p.regenAccum -= interval
+				p.hp = minInt(p.maxHp, p.hp+healAmt)
+			}
 		}
 
 		// 自动施放道家武器（按武器机制差异化发射）
@@ -1018,6 +1155,9 @@ func (r *BattleRoom) stepPickups() {
 					r.teamXp[p.team] += pk.value
 				case "coin":
 					p.coinsCollected += pk.value
+					if r.mode == ModeGuardFurnace && r.furnaceHp > 0 {
+						r.furnaceHp = minInt(r.furnaceMaxHp, r.furnaceHp+15) // 拾取元宝自动修补招财聚宝炉
+					}
 				case "heal":
 					p.hp = minInt(p.maxHp, p.hp+25)
 				case "chest":
@@ -1060,7 +1200,7 @@ func (r *BattleRoom) triggerTeamUpgradeOffers(team int) {
 			RerollsRemaining: p.rerollsRemaining,
 			CanSkip:          true,
 			SkipRewardText:   "跳过：立即回复 15% 气血并获得 15 团队经验",
-			Choices:          BuildUpgradeCards(p.upgradeLevels, int64(r.tick)+int64(idx)*17+p.offerCounter*13),
+			Choices:          BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+int64(idx)*17+p.offerCounter*13, r.cloneWeaponID),
 		}
 		p.pendingOffer = offer
 		p.offerWaitSec = 0
@@ -1115,6 +1255,9 @@ func (r *BattleRoom) stepShrines() {
 					p.coinsCollected += int(20 * r.rewardMult)
 					if !p.downed {
 						p.hp = minInt(p.maxHp, p.hp+30)
+					}
+					if s.kind == "shrine_wandering_merchant" {
+						r.grantRandomRelic(p) // 云游道商免费全队赐宝 / 法宝升 1 阶
 					}
 				}
 				r.teamXp[0] += 45
@@ -1281,10 +1424,27 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			})
 		}
 		ultTitle, ultIcon, _ := heroUltimateMeta(p.heroID)
+		ultMaxCd := float32(8.0) - r.formation.UltCdBonus
+		if ultMaxCd < 3.0 {
+			ultMaxCd = 3.0
+		}
 		relics := make([]protocol.RelicView, 0, 4)
 		for si, id := range p.relics {
 			if rs, ok := FindRelic(id); ok {
-				relics = append(relics, protocol.RelicView{Slot: RelicSlots[si], RelicID: rs.ID, Title: rs.Title, Description: rs.Description, IconID: rs.IconID})
+				tier := p.relicTiers[si]
+				if tier < 1 {
+					tier = 1
+				}
+				relics = append(relics, protocol.RelicView{
+					Slot:        RelicSlots[si],
+					RelicID:     rs.ID,
+					Title:       rs.Title,
+					Description: rs.Description,
+					IconID:      rs.IconID,
+					Tier:        tier,
+					TierName:    RelicTierName(tier),
+					UpgradeCost: RelicUpgradeCost(tier),
+				})
 			}
 		}
 
@@ -1310,11 +1470,13 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 			ActiveAbilityIDs: abilities,
 			ActiveAbilities:  activeDetails,
 			UltimateCooldown: p.ultimateCooldownSec,
-			UltimateMaxCd:    8.0,
+			UltimateMaxCd:    ultMaxCd,
 			UltimateTitle:    ultTitle,
 			UltimateIconID:   ultIcon,
 			Team:             p.team,
 			Relics:           relics,
+			DaoxinStacks:     p.daoxinStacks,
+			PveForgeLevel:    p.pveForgeLevel,
 		})
 	}
 	monsters := make([]protocol.MonsterView, 0, len(r.monsters))
@@ -1413,6 +1575,16 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 		TeamScores:           append([]int(nil), r.teamScores[:]...),
 		TeamGauges:           append([]int(nil), r.teamGauge[:]...),
 		Zones:                zones,
+		FormationID:          r.formation.ID,
+		FormationTitle:       r.formation.Title,
+		WeeklyAffixID:        r.weeklyAffix.ID,
+		WeeklyAffixTitle:     r.weeklyAffix.Title,
+		CloneWeaponID:        r.cloneWeaponID,
+		FurnaceHp:            r.furnaceHp,
+		FurnaceMaxHp:         r.furnaceMaxHp,
+		Polarity:             r.polarity,
+		PolarityLeftSec:      float32(math.Max(0, float64(25.0-r.polarityAccum))),
+		UseFreePreset:        r.useFreePreset,
 	}
 }
 
@@ -1465,7 +1637,7 @@ func (r *BattleRoom) findNearestAlivePlayerOnTeam(team int, x, y float32) *playe
 		if p.downed {
 			continue
 		}
-		if r.mode == ModeDoufa && p.team != team {
+		if IsDoufaMode(r.mode) && p.team != team {
 			continue
 		}
 		d := dist2D(x, y, p.x, p.y)

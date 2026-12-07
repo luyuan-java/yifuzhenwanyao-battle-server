@@ -6,9 +6,12 @@ package protocol
 type CreateSessionRequest struct {
 	MatchID            string   `json:"matchId"`
 	RoomID             string   `json:"roomId"`
-	Mode               string   `json:"mode"` // "coop" | "solo" | "endless" | "duel_1v1" | "doufa"
+	Mode               string   `json:"mode"` // "coop" | "solo" | "endless" | "duel_1v1" | "doufa" | "skill_clone" | "guard_furnace" | "polarity_doufa"
 	MaxPlayers         int      `json:"maxPlayers"`
 	Affixes            []string `json:"affixes"`
+	FormationID        string   `json:"formationId"`
+	WeeklyAffixID      string   `json:"weeklyAffixId"`
+	CloneWeaponID      string   `json:"cloneWeaponId"`
 	RoomThemeID        string   `json:"roomThemeId"`
 	SharedByPlayerID   string   `json:"sharedByPlayerId"`
 	PlatformCallback   string   `json:"platformCallbackUrl"`
@@ -28,7 +31,7 @@ type CreateSessionResponse struct {
 
 // ClientMessage 客户端通过 WebSocket 发送的扁平指令包。
 type ClientMessage struct {
-	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "ping"
+	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "upgrade_relic" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "ping"
 	Seq          int64   `json:"seq"`
 	MoveX        float32 `json:"moveX"`
 	MoveY        float32 `json:"moveY"`
@@ -77,9 +80,20 @@ type BattleSnapshot struct {
 	TeamLevels   []int      `json:"teamLevels"`
 	TeamXps      []int      `json:"teamXps"`
 	TeamNextXps  []int      `json:"teamNextXps"`
-	TeamScores   []int      `json:"teamScores"`
-	TeamGauges   []int      `json:"teamGauges"`
-	Zones        []ZoneView `json:"zones"`
+	TeamScores       []int      `json:"teamScores"`
+	TeamGauges       []int      `json:"teamGauges"`
+	Zones            []ZoneView `json:"zones"`
+	// 阵法、周常五行词缀与零加肝轮换模式状态
+	FormationID      string  `json:"formationId"`
+	FormationTitle   string  `json:"formationTitle"`
+	WeeklyAffixID    string  `json:"weeklyAffixId"`
+	WeeklyAffixTitle string  `json:"weeklyAffixTitle"`
+	CloneWeaponID    string  `json:"cloneWeaponId"`
+	FurnaceHp        int     `json:"furnaceHp"`
+	FurnaceMaxHp     int     `json:"furnaceMaxHp"`
+	Polarity         string  `json:"polarity"` // "" | "yang" | "yin"
+	PolarityLeftSec  float32 `json:"polarityLeftSec"`
+	UseFreePreset    bool    `json:"useFreePreset"`
 }
 
 // ZoneView 地面法阵/火场/灵露圈/Boss 红圈预警（WarnRemaining>0 表示预警中，尚未生效）。
@@ -96,13 +110,16 @@ type ZoneView struct {
 	TtlRemaining  float32 `json:"ttlRemaining"`
 }
 
-// RelicView 局内法宝槽（仅本局生效，0 局外数值）。
+// RelicView 局内法宝槽（5 阶凡/灵/宝/仙/鸿蒙，仅本局生效，0 付费数值）。
 type RelicView struct {
 	Slot        string `json:"slot"`
 	RelicID     string `json:"relicId"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	IconID      string `json:"iconId"`
+	Tier        int    `json:"tier"`
+	TierName    string `json:"tierName"`
+	UpgradeCost int    `json:"upgradeCost"`
 }
 
 type PlayerAbilityView struct {
@@ -143,6 +160,8 @@ type PlayerView struct {
 	UltimateIconID   string              `json:"ultimateIconId"`
 	Team             int                 `json:"team"`
 	Relics           []RelicView         `json:"relics"`
+	DaoxinStacks     int                 `json:"daoxinStacks"`
+	PveForgeLevel    int                 `json:"pveForgeLevel"`
 }
 
 type MonsterView struct {

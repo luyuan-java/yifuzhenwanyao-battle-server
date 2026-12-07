@@ -1,6 +1,10 @@
 package sim
 
-import "github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+import (
+	"time"
+
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+)
 
 // HeroSpec 定义三名道家 Q 版正式可玩角色（严格对齐 DaoArtCatalog.json，0 付费属性差异）。
 type HeroSpec struct {
@@ -57,6 +61,29 @@ func FindRelic(id string) (RelicSpec, bool) {
 	return RelicSpec{}, false
 }
 
+var relicTierNames = [5]string{"凡", "灵", "宝", "仙", "鸿蒙"}
+
+func RelicTierName(tier int) string {
+	if tier < 1 {
+		return ""
+	}
+	if tier > 5 {
+		tier = 5
+	}
+	return relicTierNames[tier-1]
+}
+
+// RelicUpgradeCost 返回局内云游道商升品所需临时灵币（100% 不掉级，满阶 5 返回 0）。
+func RelicUpgradeCost(tier int) int {
+	if tier <= 0 {
+		return 30 // 空槽直购一件凡品法宝
+	}
+	if tier >= 5 {
+		return 0
+	}
+	return tier * 25
+}
+
 // EvolutionSpec 满级超武：武器 Lv.5 + 对应心法 ≥1 级自动飞升。
 type EvolutionSpec struct {
 	WeaponID  string
@@ -86,31 +113,138 @@ func EvolvedTitle(weaponID string, levels map[string]int) string {
 
 // 对局模式
 const (
-	ModeCoop  = "coop"
-	ModeSolo  = "solo"
-	ModeDuel  = "duel_1v1" // 1v1 好友演武（直接对战，无妖魔）
-	ModeDoufa = "doufa"    // 2v2~5v5 镇妖斗法（PvPvE 刷怪竞速 + 空投精英干扰）
+	ModeCoop          = "coop"
+	ModeSolo          = "solo"
+	ModeDuel          = "duel_1v1"       // 1v1 好友演武（直接对战，无妖魔）
+	ModeDoufa         = "doufa"          // 2v2~5v5 镇妖斗法（PvPvE 刷怪竞速 + 空投精英干扰）
+	ModeSkillClone    = "skill_clone"    // 零加肝轮换：万法同源 · 全员克隆同法宝爽局
+	ModeGuardFurnace  = "guard_furnace"  // 零加肝轮换：护卫招财炉 · 守护广场中央聚宝炉
+	ModePolarityDoufa = "polarity_doufa" // 零加肝轮换：阴阳易势斗法 · 每 25 秒切换阳/阴极爆发
 )
 
-func IsPvpMode(mode string) bool { return mode == ModeDuel || mode == ModeDoufa }
+func IsDoufaMode(mode string) bool { return mode == ModeDoufa || mode == ModePolarityDoufa }
+func IsPvpMode(mode string) bool   { return mode == ModeDuel || IsDoufaMode(mode) }
+
+// IsFairPresetMode 公平预设局（use_free_preset=true）：自动忽略局外 PvE 免费炼器阶数，保证 100% 公平竞技。
+func IsFairPresetMode(mode string) bool {
+	return IsPvpMode(mode) || mode == ModeSkillClone
+}
+
+// WeaponPolarity 阴阳易势斗法的武器极性：飞剑/飞刀/旋镖属阳，天雷/火符/灵葫/天书属阴。
+func WeaponPolarity(weaponID string) string {
+	switch weaponID {
+	case "weapon_sword", "weapon_dagger", "weapon_shuriken":
+		return "yang"
+	case "weapon_thunder", "weapon_molotov", "weapon_gourd", "weapon_book":
+		return "yin"
+	default:
+		return ""
+	}
+}
 
 // ModeMaxPlayers 返回模式人数上限。
 func ModeMaxPlayers(mode string, requested int) int {
 	switch mode {
 	case ModeDuel:
 		return 2
-	case ModeDoufa:
+	case ModeDoufa, ModePolarityDoufa:
 		if requested < 2 || requested > 10 {
 			return 10
 		}
 		return requested
 	case ModeSolo:
 		return 1
+	case ModeSkillClone, ModeGuardFurnace:
+		if requested <= 0 || requested > 5 {
+			return 5
+		}
+		return requested
 	}
 	if requested <= 0 || requested > 5 {
 		return 5
 	}
 	return requested
+}
+
+// FormationSpec 5 套全员免费道家阵法（源自五行奇谈，0 门槛全队生效）。
+type FormationSpec struct {
+	ID          string
+	Title       string
+	Description string
+	DamageMult  float32
+	MaxHpMult   float32
+	DamageTaken float32
+	SpeedMult   float32
+	PickupBonus float32
+	CooldownMul float32
+	UltCdBonus  float32
+	RegenPer4s  int
+	ReviveMult  float32
+}
+
+var FormationCatalog = []FormationSpec{
+	{ID: "formation_tianfu", Title: "天覆阵", Description: "全队符法伤害 +12%，气血 -5%", DamageMult: 1.12, MaxHpMult: 0.95, DamageTaken: 1.0, SpeedMult: 1.0, CooldownMul: 1.0, ReviveMult: 1.0},
+	{ID: "formation_dizai", Title: "地载阵", Description: "全队气血 +20%，受击伤害 -10%", DamageMult: 1.0, MaxHpMult: 1.20, DamageTaken: 0.90, SpeedMult: 1.0, CooldownMul: 1.0, ReviveMult: 1.0},
+	{ID: "formation_fengyang", Title: "风扬阵", Description: "全队移速 +12%，拾取范围 +1.2", DamageMult: 1.0, MaxHpMult: 1.0, DamageTaken: 1.0, SpeedMult: 1.12, PickupBonus: 1.2, CooldownMul: 1.0, ReviveMult: 1.0},
+	{ID: "formation_yunchui", Title: "云垂阵", Description: "全队每 4 秒回血 +4，互救加速 +40%", DamageMult: 1.0, MaxHpMult: 1.0, DamageTaken: 1.0, SpeedMult: 1.0, CooldownMul: 1.0, RegenPer4s: 4, ReviveMult: 1.4},
+	{ID: "formation_huyi", Title: "虎翼阵", Description: "全队冷却 -10%，大招冷却 -1.5 秒", DamageMult: 1.0, MaxHpMult: 1.0, DamageTaken: 1.0, SpeedMult: 1.0, CooldownMul: 0.90, UltCdBonus: 1.5, ReviveMult: 1.0},
+}
+
+func ResolveFormation(id string) FormationSpec {
+	for _, f := range FormationCatalog {
+		if f.ID == id {
+			return f
+		}
+	}
+	return FormationCatalog[0]
+}
+
+// WeeklyWuxingSpec 五行周常词缀（按 UTC+8 周一 05:00 零时钟 5 周确定性轮换，共享奖励池不加肝）。
+type WeeklyWuxingSpec struct {
+	Index       int
+	ID          string
+	Title       string
+	Description string
+}
+
+var WeeklyWuxingCatalog = []WeeklyWuxingSpec{
+	{Index: 0, ID: "wuxing_jin", Title: "金·锋芒破阵周", Description: "全员符法伤害 +15%，首领气血 +15%"},
+	{Index: 1, ID: "wuxing_mu", Title: "木·灵脉涤尘周", Description: "全员每 3 秒回血 +3，首领周期小幅回血"},
+	{Index: 2, ID: "wuxing_shui", Title: "水·蓄势聚灵周", Description: "全员法宝冷却 -15%，阵域范围 +0.25"},
+	{Index: 3, ID: "wuxing_huo", Title: "火·烈焰连携周", Description: "火符与天雷伤害 +25%，首领提早现身"},
+	{Index: 4, ID: "wuxing_tu", Title: "土·守御反震周", Description: "全员最大气血 +25，近身反震 +10"},
+}
+
+// CurrentWeeklyWuxing 与平台服共用完全一致的 UTC+8 周一 05:00 周序号算法。
+func CurrentWeeklyWuxing(now time.Time) WeeklyWuxingSpec {
+	const mondayFiveAmUtc8Offset = int64(3*86400 + 21*3600) // 1970-01-05 05:00 UTC+8 = 1970-01-04 21:00 UTC
+	sec := now.UTC().Unix() - mondayFiveAmUtc8Offset
+	week := sec / (7 * 86400)
+	if week < 0 {
+		week = 0
+	}
+	return WeeklyWuxingCatalog[int(week)%len(WeeklyWuxingCatalog)]
+}
+
+func ResolveWeeklyWuxing(id string, now time.Time) WeeklyWuxingSpec {
+	for _, w := range WeeklyWuxingCatalog {
+		if w.ID == id {
+			return w
+		}
+	}
+	return CurrentWeeklyWuxing(now)
+}
+
+var CloneWeaponPool = []string{"weapon_sword", "weapon_thunder", "weapon_shuriken", "weapon_molotov", "weapon_dagger"}
+
+func ResolveCloneWeapon(id string, now time.Time) string {
+	for _, w := range CloneWeaponPool {
+		if w == id {
+			return w
+		}
+	}
+	w := CurrentWeeklyWuxing(now)
+	return CloneWeaponPool[w.Index%len(CloneWeaponPool)]
 }
 
 // UpgradeSpec 定义 16 项真实局内可玩符法/被动（对齐 DaoArtCatalog 技能图标）。
@@ -190,8 +324,32 @@ var MiniBossSpec = MonsterSpec{
 	ActorID: "orig_boss_minor", Name: "铜铃卫", IsBoss: true, BaseHp: 360, MoveSpeed: 1.75, TouchDmg: 22, XpValue: 120, CoinValue: 35,
 }
 
+var BossGoldToadSpec = MonsterSpec{
+	ActorID: "boss_gold_toad", Name: "金甲招财蟾王", IsBoss: true, BaseHp: 420, MoveSpeed: 1.85, TouchDmg: 24, XpValue: 150, CoinValue: 55,
+}
+
+var BossLanternSpiritSpec = MonsterSpec{
+	ActorID: "boss_lantern_spirit", Name: "红莲灯魅娘", IsBoss: true, BaseHp: 620, MoveSpeed: 1.9, TouchDmg: 26, XpValue: 200, CoinValue: 65,
+}
+
 var StageBossSpec = MonsterSpec{
 	ActorID: "orig_boss01", Name: "玄坛石尊", IsBoss: true, BaseHp: 900, MoveSpeed: 1.6, TouchDmg: 28, XpValue: 260, CoinValue: 80,
+}
+
+var BossThunderDrakeSpec = MonsterSpec{
+	ActorID: "boss_thunder_drake", Name: "九霄玄雷蛟", IsBoss: true, BaseHp: 980, MoveSpeed: 1.95, TouchDmg: 30, XpValue: 290, CoinValue: 90,
+}
+
+var AllBossSpecs = []MonsterSpec{
+	BossGoldToadSpec,
+	MiniBossSpec,
+	BossLanternSpiritSpec,
+	StageBossSpec,
+	BossThunderDrakeSpec,
+}
+
+func IsStageBossActor(actorID string) bool {
+	return actorID == StageBossSpec.ActorID || actorID == BossThunderDrakeSpec.ActorID
 }
 
 var UpgradePool = []UpgradeSpec{
@@ -209,6 +367,7 @@ var UpgradePool = []UpgradeSpec{
 	{ID: "passive_lifesteal", Title: "汲灵回春", Description: "每次击破妖魔回复气血并强化团队续航", IconID: "abilities__ability_lifesteal", Category: "passive", MaxLevel: 4},
 	{ID: "passive_speed", Title: "御风冰履", Description: "移动速度提升 12%，走位更轻盈", IconID: "abilities__ability_ice_skate", Category: "passive", MaxLevel: 4},
 	{ID: "passive_protection", Title: "护身金光", Description: "最大气血 +25 并立即回满该部分气血", IconID: "abilities__icon_protection", Category: "passive", MaxLevel: 4},
+	{ID: "passive_daoxin_stack", Title: "道心叠浪", Description: "每击破 12 妖魔或互救 1 次叠 1 层（上限 5 层，复活保留），每层 +4% 伤害与 +3% 减伤", IconID: "preserved-ui__badge_taiji", Category: "passive", MaxLevel: 3},
 }
 
 var AffixCatalog = map[string]AffixSpec{
@@ -234,7 +393,11 @@ func FindUpgrade(id string) (UpgradeSpec, bool) {
 }
 
 func BuildUpgradeCards(levels map[string]int, seed int64) []protocol.UpgradeCardView {
-	// 与客户端 4 个道法槽对齐：已持满 4 把武器后只刷已有武器升级或心法，提高合成 Lv.5 超武概率
+	return BuildUpgradeCardsForMode(levels, seed, "")
+}
+
+func BuildUpgradeCardsForMode(levels map[string]int, seed int64, cloneWeaponID string) []protocol.UpgradeCardView {
+	// 与客户端 4 个道法槽对齐：已持满 4 把武器后只刷已有武器升级或心法；万法同源克隆赛仅允许强化锁定法宝与心法
 	ownedWeapons := 0
 	for _, u := range UpgradePool {
 		if u.Category == "weapon" && levels[u.ID] > 0 {
@@ -244,6 +407,9 @@ func BuildUpgradeCards(levels map[string]int, seed int64) []protocol.UpgradeCard
 	var eligible []UpgradeSpec
 	for _, u := range UpgradePool {
 		if levels[u.ID] >= u.MaxLevel {
+			continue
+		}
+		if cloneWeaponID != "" && u.Category == "weapon" && u.ID != cloneWeaponID {
 			continue
 		}
 		if u.Category == "weapon" && levels[u.ID] == 0 && ownedWeapons >= 4 {

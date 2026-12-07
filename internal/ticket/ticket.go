@@ -24,6 +24,7 @@ type BattleClaims struct {
 	SharedByPlayerID string   `json:"sharedByPlayerId"`
 	Affixes          []string `json:"affixes"`
 	IsReconnect      bool     `json:"isReconnect"`
+	PveForgeLevel    int      `json:"pveForgeLevel"` // 仅免费 PvE 炼器总阶数（0..20），PvP/公平轮换局自动归零
 	CombatBonus      int      `json:"combatBonus"`
 	IssuedAtUnix     int64    `json:"issuedAtUnix"`
 	ExpiresAtUnix    int64    `json:"expiresAtUnix"`

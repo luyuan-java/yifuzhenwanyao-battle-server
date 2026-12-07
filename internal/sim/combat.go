@@ -29,18 +29,34 @@ func applyProjectileVfxSkin(baseSprite, vfxSkinID string) string {
 	}
 }
 
-// damagePlayer 统一结算玩家受伤（妖魔碰撞/妖弹/Boss 红圈/演武敌方符法），含太极替身符免死。
+// damagePlayer 统一结算玩家受伤（妖魔碰撞/妖弹/Boss 红圈/演武敌方符法），含阵法减伤、道心叠层减伤（守 60% 上限）与太极替身符免死。
 func (r *BattleRoom) damagePlayer(target *playerState, dmg int, attacker *playerState) {
 	if target == nil || target.downed || r.settled || dmg <= 0 {
 		return
 	}
-	target.hp -= dmg
+	takenMult := r.formation.DamageTaken
+	if takenMult <= 0 {
+		takenMult = 1.0
+	}
+	dr := float32(target.daoxinStacks) * 0.03
+	if lvl := target.upgradeLevels["passive_daoxin_stack"]; lvl > 1 {
+		dr *= float32(lvl) * 0.75
+	}
+	if dr > 0.60 {
+		dr = 0.60 // 守住 60% 减伤红线（对齐五行奇谈叠层规则）
+	}
+	finalDmg := int(math.Round(float64(dmg) * float64(takenMult) * float64(1-dr)))
+	if finalDmg < 1 {
+		finalDmg = 1
+	}
+	target.hp -= finalDmg
 	if target.hp > 0 {
 		return
 	}
 	if target.hasRelic("relic_taiji_charm") && target.cheatDeathCd <= 0 {
+		tier := target.relicTier("relic_taiji_charm")
 		target.hp = maxInt(1, target.maxHp*3/10)
-		target.cheatDeathCd = 30
+		target.cheatDeathCd = float32(maxInt(14, 30-(tier-1)*4))
 		return
 	}
 	target.hp = 0
@@ -52,14 +68,30 @@ func (r *BattleRoom) damagePlayer(target *playerState, dmg int, attacker *player
 	}
 }
 
+func (r *BattleRoom) effectiveDamageMult(p *playerState) float32 {
+	m := p.damageMult
+	if p.daoxinStacks > 0 {
+		per := float32(0.04)
+		if lvl := p.upgradeLevels["passive_daoxin_stack"]; lvl > 1 {
+			per += float32(lvl-1) * 0.02
+		}
+		m *= 1 + float32(p.daoxinStacks)*per
+	}
+	return m
+}
+
 func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 	if r.settled || p.downed || p.ultimateCooldownSec > 0 {
 		return
 	}
-	p.ultimateCooldownSec = 8.0
+	cd := float32(8.0) - r.formation.UltCdBonus
+	if cd < 3.0 {
+		cd = 3.0
+	}
+	p.ultimateCooldownSec = cd
 	_, _, baseSprite := heroUltimateMeta(p.heroID)
 	sprite := applyProjectileVfxSkin(baseSprite, p.equippedVfxID)
-	dmg := int(float32(28+r.teamLevel[p.team]*6) * p.damageMult)
+	dmg := int(float32(28+r.teamLevel[p.team]*6) * r.effectiveDamageMult(p))
 	const burstCount = 8
 	const speed = float32(11.5)
 	for i := 0; i < burstCount; i++ {
@@ -99,7 +131,7 @@ func (r *BattleRoom) nearestTargetPos(x, y float32, team int) (float32, float32,
 		if m.hp <= 0 {
 			continue
 		}
-		if r.mode == ModeDoufa && m.team != team {
+		if IsDoufaMode(r.mode) && m.team != team {
 			continue
 		}
 		if d := dist2D(x, y, m.x, m.y); d < bestD {
@@ -194,7 +226,13 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 			continue
 		}
 		evolved := EvolvedTitle(spec.ID, p.upgradeLevels) != ""
-		dmgF := float32(14+lvl*6) * p.damageMult
+		dmgF := float32(14+lvl*6) * r.effectiveDamageMult(p)
+		if r.mode == ModePolarityDoufa && r.polarity != "" && WeaponPolarity(spec.ID) == r.polarity {
+			dmgF *= 1.40 // 阴阳易势：顺应当前极性伤害 +40%
+		}
+		if r.weeklyAffix.ID == "wuxing_huo" && !IsPvpMode(r.mode) && (spec.ID == "weapon_molotov" || spec.ID == "weapon_thunder") {
+			dmgF *= 1.25 // 火·烈焰连携周
+		}
 		extra := p.extraProjectiles
 		if evolved {
 			dmgF *= 1.6
@@ -332,7 +370,7 @@ func (r *BattleRoom) stepProjectiles() {
 				if m.hp <= 0 || proj.hitCooldowns[m.entityID] > 0 {
 					continue
 				}
-				if r.mode == ModeDoufa && m.team != proj.team {
+				if IsDoufaMode(r.mode) && m.team != proj.team {
 					continue
 				}
 				hitDist := proj.radius
@@ -430,7 +468,7 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 	owner := r.players[z.ownerID]
 	if z.damage > 0 {
 		for _, m := range r.monsters {
-			if m.hp > 0 && (r.mode != ModeDoufa || m.team == z.team) && dist2D(z.x, z.y, m.x, m.y) <= z.radius {
+			if m.hp > 0 && (!IsDoufaMode(r.mode) || m.team == z.team) && dist2D(z.x, z.y, m.x, m.y) <= z.radius {
 				m.hp -= z.damage
 				if m.hp <= 0 {
 					r.onMonsterKilled(m, z.ownerID)
@@ -452,7 +490,88 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 	}
 }
 
-// grantRandomRelic 宝箱开出一件空槽法宝（4 槽全满则折算 30 灵币 + 回血）；效果仅本局生效。
+// triggerWuxingResonance 每 20 秒触发全队五行共鸣波（组队人数越多共鸣越强，鼓励开黑配合）。
+func (r *BattleRoom) triggerWuxingResonance() {
+	aliveTeamCount := [2]int{}
+	for _, p := range r.players {
+		if !p.downed {
+			aliveTeamCount[p.team]++
+		}
+	}
+	for _, pid := range r.playerOrder {
+		p := r.players[pid]
+		if p.downed {
+			continue
+		}
+		squadBonus := float32(1.0) + float32(maxInt(0, aliveTeamCount[p.team]-1))*0.10
+		dmg := int(float32(22+r.wave*5) * r.effectiveDamageMult(p) * squadBonus)
+		heal := int(float32(8) * squadBonus)
+		r.spawnZone("bagua", p, p.team, false, p.x, p.y, 3.6+p.aoeRadiusBonus, 0, 0.7, 0, dmg, heal)
+	}
+}
+
+// applyRelicTierDelta 按阶位增量施加法宝属性（1..5 阶凡/灵/宝/仙/鸿蒙），确保强化绝对精准不漂移。
+func (r *BattleRoom) applyRelicTierDelta(p *playerState, relicID string, oldTier, newTier int) {
+	if newTier <= oldTier {
+		return
+	}
+	for t := oldTier + 1; t <= newTier; t++ {
+		first := t == 1
+		switch relicID {
+		case "relic_zijin_crown":
+			if first {
+				p.damageMult += 0.15
+			} else {
+				p.damageMult += 0.05
+			}
+		case "relic_wuxing_bag":
+			step := 0.02
+			if first {
+				heroes := map[string]bool{}
+				for _, o := range r.players {
+					if o.team == p.team {
+						heroes[o.heroID] = true
+					}
+				}
+				step = 0.04 * float64(maxInt(1, len(heroes)))
+			}
+			p.cooldownMult = float32(math.Max(0.40, float64(p.cooldownMult)*(1-step)))
+		case "relic_bagua_robe":
+			add := 15
+			if first {
+				add = 30
+			}
+			p.maxHp += add
+			p.hp += add
+		case "relic_red_mirror":
+			if first {
+				p.reviveSpeedMult += 1.0
+			} else {
+				p.reviveSpeedMult += 0.25
+			}
+		case "relic_gold_toad":
+			if first {
+				p.pickupRadius += 1.5
+			} else {
+				p.pickupRadius += 0.4
+			}
+		case "relic_yuheng_jade":
+			if first {
+				p.moveSpeed *= 1.10
+			} else {
+				p.moveSpeed *= 1.03
+			}
+		case "relic_bronze_mirror":
+			if first {
+				p.thorns += 12
+			} else {
+				p.thorns += 6
+			}
+		}
+	}
+}
+
+// grantRandomRelic 宝箱开出空槽凡品法宝；若 4 槽已满则免费为随机未满阶法宝升 1 阶（凡→灵→宝→仙→鸿蒙）；全 5 阶折算 50 灵币 + 50 气血。
 func (r *BattleRoom) grantRandomRelic(p *playerState) {
 	var cands []RelicSpec
 	for _, rs := range RelicCatalog {
@@ -462,38 +581,95 @@ func (r *BattleRoom) grantRandomRelic(p *playerState) {
 			}
 		}
 	}
-	if len(cands) == 0 {
-		p.coinsCollected += 30
-		p.hp = minInt(p.maxHp, p.hp+30)
-		return
-	}
-	rs := cands[int(r.nextRandFloat()*float32(len(cands)))%len(cands)]
-	for si, slot := range RelicSlots {
-		if slot == rs.Slot {
-			p.relics[si] = rs.ID
-		}
-	}
-	switch rs.ID {
-	case "relic_zijin_crown":
-		p.damageMult += 0.15
-	case "relic_wuxing_bag":
-		heroes := map[string]bool{}
-		for _, o := range r.players {
-			if o.team == p.team {
-				heroes[o.heroID] = true
+	if len(cands) > 0 {
+		rs := cands[int(r.nextRandFloat()*float32(len(cands)))%len(cands)]
+		for si, slot := range RelicSlots {
+			if slot == rs.Slot {
+				p.relics[si] = rs.ID
+				p.relicTiers[si] = 1
+				r.applyRelicTierDelta(p, rs.ID, 0, 1)
+				return
 			}
 		}
-		p.cooldownMult = float32(math.Max(0.45, float64(p.cooldownMult)*(1-0.04*float64(len(heroes)))))
-	case "relic_bagua_robe":
-		p.maxHp += 30
-		p.hp += 30
-	case "relic_red_mirror":
-		p.reviveSpeedMult = 2
-	case "relic_gold_toad":
-		p.pickupRadius += 1.5
-	case "relic_yuheng_jade":
-		p.moveSpeed *= 1.10
-	case "relic_bronze_mirror":
-		p.thorns = 12
 	}
+	// 4 槽均已装备：优先为随机未达 5 阶的法宝升品
+	var upgradable []int
+	for si := 0; si < 4; si++ {
+		if p.relics[si] != "" && p.relicTiers[si] < 5 {
+			upgradable = append(upgradable, si)
+		}
+	}
+	if len(upgradable) > 0 {
+		si := upgradable[int(r.nextRandFloat()*float32(len(upgradable)))%len(upgradable)]
+		oldT := p.relicTiers[si]
+		p.relicTiers[si] = oldT + 1
+		r.applyRelicTierDelta(p, p.relics[si], oldT, oldT+1)
+		return
+	}
+	p.coinsCollected += 50
+	p.hp = minInt(p.maxHp, p.hp+50)
+}
+
+// upgradeRelicWithCoins 局内云游道商 / 槽位点击升品：消耗本局打出的临时灵币，100% 不掉级升品（零付费数值）。
+func (r *BattleRoom) upgradeRelicWithCoins(p *playerState, slotName string) bool {
+	if p == nil || p.downed || r.settled {
+		return false
+	}
+	targetIdx := -1
+	if slotName != "" {
+		for si, s := range RelicSlots {
+			if s == slotName {
+				targetIdx = si
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return false
+		}
+	} else {
+		// 未指定槽位时：优先升级已装备且阶数最低的法宝，其次填补空槽
+		bestTier := 6
+		for si := 0; si < 4; si++ {
+			if p.relics[si] != "" && p.relicTiers[si] < 5 && p.relicTiers[si] < bestTier {
+				bestTier = p.relicTiers[si]
+				targetIdx = si
+			}
+		}
+		if targetIdx < 0 {
+			for si := 0; si < 4; si++ {
+				if p.relics[si] == "" {
+					targetIdx = si
+					break
+				}
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return false
+	}
+	curTier := p.relicTiers[targetIdx]
+	cost := RelicUpgradeCost(curTier)
+	if cost <= 0 || p.coinsCollected < cost {
+		return false
+	}
+	p.coinsCollected -= cost
+	if p.relics[targetIdx] == "" {
+		var slotCands []RelicSpec
+		for _, rs := range RelicCatalog {
+			if rs.Slot == RelicSlots[targetIdx] {
+				slotCands = append(slotCands, rs)
+			}
+		}
+		if len(slotCands) == 0 {
+			return false
+		}
+		rs := slotCands[int(r.nextRandFloat()*float32(len(slotCands)))%len(slotCands)]
+		p.relics[targetIdx] = rs.ID
+		p.relicTiers[targetIdx] = 1
+		r.applyRelicTierDelta(p, rs.ID, 0, 1)
+		return true
+	}
+	p.relicTiers[targetIdx] = curTier + 1
+	r.applyRelicTierDelta(p, p.relics[targetIdx], curTier, curTier+1)
+	return true
 }
