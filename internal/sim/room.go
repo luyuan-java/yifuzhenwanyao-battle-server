@@ -112,6 +112,8 @@ type playerState struct {
 	equippedVfxID       string
 	x                   float32
 	y                   float32
+	velX                float32 // 平滑估算的玩家实际移速，供首领预判截路（自然带人脑跟随滞后）
+	velY                float32
 	inputX              float32
 	inputY              float32
 	facingLeft          bool
@@ -193,6 +195,7 @@ type monsterState struct {
 	pattern    int
 	elite      bool
 	regenAccum float32
+	bossAI     bossAIState
 }
 
 // zoneState 地面法阵：先预警 warnSec，再生效；pulseSec>0 为持续脉冲，否则单次爆发。
@@ -1065,6 +1068,7 @@ func (r *BattleRoom) stepPlayers() {
 	for _, pid := range r.playerOrder {
 		p := r.players[pid]
 		if p.downed {
+			p.velX, p.velY = 0, 0
 			if p.extracted {
 				continue // 主动离场者不可再被复活
 			}
@@ -1101,6 +1105,7 @@ func (r *BattleRoom) stepPlayers() {
 		}
 
 		// 移动更新
+		oldX, oldY := p.x, p.y
 		dx := p.inputX * p.moveSpeed * tickDeltaSec
 		dy := p.inputY * p.moveSpeed * tickDeltaSec
 		p.moving = (dx*dx + dy*dy) > 0.00001
@@ -1108,6 +1113,11 @@ func (r *BattleRoom) stepPlayers() {
 			p.facingLeft = dx < 0
 		}
 		p.x, p.y = r.clampToTeamArena(p.team, p.x+dx, p.y+dy)
+		// 指数平滑实际位移速度（~0.3s 惯性），让 Boss 预判能被玩家急停变向骗到
+		instVx := (p.x - oldX) / tickDeltaSec
+		instVy := (p.y - oldY) / tickDeltaSec
+		p.velX = p.velX*0.72 + instVx*0.28
+		p.velY = p.velY*0.72 + instVy*0.28
 		if p.cheatDeathCd > 0 {
 			p.cheatDeathCd -= tickDeltaSec
 		}
@@ -1606,6 +1616,18 @@ func (r *BattleRoom) broadcast(env protocol.ServerEnvelope) {
 	}
 	for _, p := range r.players {
 		if p.sink != nil {
+			p.sink.Enqueue(raw)
+		}
+	}
+}
+
+func (r *BattleRoom) broadcastToTeam(team int, env protocol.ServerEnvelope) {
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	for _, p := range r.players {
+		if p.sink != nil && (!IsDoufaMode(r.mode) || p.team == team) {
 			p.sink.Enqueue(raw)
 		}
 	}

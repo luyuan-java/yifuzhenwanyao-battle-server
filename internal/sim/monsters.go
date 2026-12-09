@@ -106,7 +106,7 @@ func (r *BattleRoom) newMonster(spec MonsterSpec, scale, x, y float32, team int)
 	}
 	cx, cy := r.clampToTeamArena(team, x, y)
 	r.nextEntityID++
-	return &monsterState{
+	m := &monsterState{
 		entityID: r.nextEntityID,
 		spec:     spec,
 		team:     team,
@@ -116,6 +116,10 @@ func (r *BattleRoom) newMonster(spec MonsterSpec, scale, x, y float32, team int)
 		maxHp:    hp,
 		actionCd: 1.5 + r.nextRandFloat()*1.5,
 	}
+	if spec.IsBoss {
+		r.initBossAI(m)
+	}
+	return m
 }
 
 func (r *BattleRoom) spawnMonster(spec MonsterSpec, scale float32) {
@@ -310,24 +314,18 @@ func (r *BattleRoom) stepMonsters() {
 		}
 		ang := math.Atan2(float64(dy), float64(dx))
 		move := float32(1.0) // 朝目标移动倍率；负数为后撤，0 为原地
+		faceDx := dx
+		contactTarget := target
+		contactD := d
 		switch {
 		case m.spec.IsBoss:
-			if m.dashSec > 0 {
-				m.dashSec -= tickDeltaSec
-				m.x += m.dashVx * tickDeltaSec
-				m.y += m.dashVy * tickDeltaSec
-				move = 0
-			} else if m.windup > 0 {
-				m.windup -= tickDeltaSec
-				move = 0
-				if m.windup <= 0 {
-					sp := m.spec.MoveSpeed * 4.2
-					m.dashVx, m.dashVy = float32(math.Cos(ang))*sp, float32(math.Sin(ang))*sp
-					m.dashSec = 0.55
-					r.spawnZone("boss_slam", nil, -1, true, m.x, m.y, 2.3, 0.85, 0.35, 0, m.spec.TouchDmg*6/5, 0)
-				}
-			} else if m.actionCd <= 0 && d < 15 && target != nil {
-				r.bossAction(m, target, ang)
+			_, btx, _ := r.stepBoss(m, target, targetIsFurnace, tx, ty)
+			faceDx = btx - m.x
+			move = 0
+			if contactTarget != nil && !targetIsFurnace {
+				contactD = dist2D(m.x, m.y, contactTarget.x, contactTarget.y)
+			} else if targetIsFurnace {
+				contactD = dist2D(m.x, m.y, 0, 0)
 			}
 		case m.spec.Behavior == "ranged":
 			switch {
@@ -377,23 +375,23 @@ func (r *BattleRoom) stepMonsters() {
 			m.y += (dy / d) * step
 		}
 		m.x, m.y = r.clampToTeamArena(m.team, m.x, m.y)
-		if math.Abs(float64(dx)) > 0.01 {
-			m.facingLeft = dx < 0
+		if math.Abs(float64(faceDx)) > 0.01 {
+			m.facingLeft = faceDx < 0
 		}
 		contactDist := float32(0.85)
 		if m.spec.IsBoss {
 			contactDist = 1.25
 		}
-		if targetIsFurnace && d <= contactDist+0.8 && m.touchCd <= 0 {
+		if targetIsFurnace && contactD <= contactDist+0.8 && m.touchCd <= 0 {
 			m.touchCd = 0.85
 			r.furnaceHp = maxInt(0, r.furnaceHp-m.spec.TouchDmg)
-		} else if !targetIsFurnace && target != nil && d <= contactDist && m.touchCd <= 0 {
+		} else if !targetIsFurnace && contactTarget != nil && contactD <= contactDist && m.touchCd <= 0 {
 			m.touchCd = 0.75
-			r.damagePlayer(target, m.spec.TouchDmg, nil)
-			if target.thorns > 0 {
-				m.hp -= target.thorns
+			r.damagePlayer(contactTarget, m.spec.TouchDmg, nil)
+			if contactTarget.thorns > 0 {
+				m.hp -= contactTarget.thorns
 				if m.hp <= 0 {
-					r.onMonsterKilled(m, target.playerID)
+					r.onMonsterKilled(m, contactTarget.playerID)
 				}
 			}
 		}
@@ -402,105 +400,17 @@ func (r *BattleRoom) stepMonsters() {
 	r.monsters = kept
 }
 
-// bossAction 5 大首领完全差异化招式：
-// 铜铃卫：重砸红圈；金甲招财蟾王：连跳震地掉元宝/八方铜钱阵/召冲锋魅；
-// 红莲灯魅娘：十字火灯爆/双旋灯火弹幕/召远程灵+护体回血；
-// 九霄玄雷蛟：全队点名延迟天雷/11 道雷霆扇/奔雷冲锋留雷阵；玄坛石尊：三连砸地/9 球扇/召小魁。
+// bossAction 5 大首领完全差异化招式 + 类玩家情境效用选招与预判封路（委托 boss_ai.go）。
 func (r *BattleRoom) bossAction(m *monsterState, target *playerState, ang float64) {
-	slamDmg := m.spec.TouchDmg * 6 / 5
-	switch m.spec.ActorID {
-	case MiniBossSpec.ActorID:
-		m.actionCd = 4.0
-		r.spawnZone("boss_slam", nil, -1, true, target.x, target.y, 2.4, 1.1, 0.35, 0, slamDmg, 0)
-	case BossGoldToadSpec.ActorID:
-		m.actionCd = 3.5
-		switch m.pattern % 3 {
-		case 0: // 金元宝连跳震地 + 溅落 1 枚招财元宝
-			for i := 0; i < 3; i++ {
-				frac := float32(i+1) / 3.0
-				zx, zy := r.clampToTeamArena(m.team, m.x+(target.x-m.x)*frac, m.y+(target.y-m.y)*frac)
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.1, 0.9+float32(i)*0.25, 0.35, 0, slamDmg, 0)
-			}
-			cx, cy := r.clampToTeamArena(m.team, m.x+0.8, m.y)
-			r.nextEntityID++
-			r.pickups = append(r.pickups, &pickupState{entityID: r.nextEntityID, kind: "coin", spriteID: "original-base__item_regen", x: cx, y: cy, value: 12})
-		case 1: // 八方招财铜钱弹幕环
-			for i := 0; i < 8; i++ {
-				r.fireHostileOrb(m, ang+float64(i)*math.Pi/4.0, 4.6, m.spec.TouchDmg/2, "vfx_proj_golden_ingot")
-			}
-		case 2: // 召唤 2 只灯芯冲锋小魅
-			for i := 0; i < 2; i++ {
-				a := ang + float64(i*2-1)*0.9
-				r.pendingMonsters = append(r.pendingMonsters,
-					r.newMonster(NormalMonsters[3], 1.0, m.x+float32(math.Cos(a))*1.8, m.y+float32(math.Sin(a))*1.8, m.team))
-			}
-		}
-		m.pattern++
-	case BossLanternSpiritSpec.ActorID:
-		m.actionCd = 3.3
-		switch m.pattern % 3 {
-		case 0: // 红莲火灯十字连环爆
-			offsets := [4][2]float32{{2.4, 0}, {-2.4, 0}, {0, 2.4}, {0, -2.4}}
-			for _, o := range offsets {
-				zx, zy := r.clampToTeamArena(m.team, target.x+o[0], target.y+o[1])
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.0, 1.05, 0.40, 0, slamDmg, 0)
-			}
-		case 1: // 双旋红莲灯火 10 球扇
-			for i := -4; i <= 5; i++ {
-				r.fireHostileOrb(m, ang+float64(i)*0.18, 4.8, m.spec.TouchDmg/2, "abilities__ability_molotov")
-			}
-		case 2: // 召唤 2 只青符灵远程护卫 + 自身小幅聚灵回血 6%
-			m.hp = minInt(m.maxHp, m.hp+maxInt(1, m.maxHp*6/100))
-			for i := 0; i < 2; i++ {
-				a := ang + float64(i*2-1)*1.2
-				r.pendingMonsters = append(r.pendingMonsters,
-					r.newMonster(NormalMonsters[2], 1.0, m.x+float32(math.Cos(a))*2.0, m.y+float32(math.Sin(a))*2.0, m.team))
-			}
-		}
-		m.pattern++
-	case BossThunderDrakeSpec.ActorID:
-		m.actionCd = 3.2
-		switch m.pattern % 3 {
-		case 0: // 九霄点名天雷：锁定当前阵营全部存活玩家，强迫走位分散
-			for _, pid := range r.playerOrder {
-				pl := r.players[pid]
-				if pl.downed || (IsDoufaMode(r.mode) && pl.team != m.team) {
-					continue
-				}
-				r.spawnZone("boss_slam", nil, -1, true, pl.x, pl.y, 2.5, 1.15, 0.40, 0, slamDmg, 0)
-			}
-		case 1: // 11 道雷霆宽扇齐射
-			for i := -5; i <= 5; i++ {
-				r.fireHostileOrb(m, ang+float64(i)*0.16, 5.4, m.spec.TouchDmg/2, "abilities__icon_thunder")
-			}
-		case 2: // 蓄力奔雷突进并留下雷阵
-			m.windup = 0.65
-			zx, zy := r.clampToTeamArena(m.team, target.x, target.y)
-			r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.4, 1.25, 0.35, 0, slamDmg, 0)
-		}
-		m.pattern++
-	default: // StageBossSpec 玄坛石尊
-		m.actionCd = 3.4
-		switch m.pattern % 3 {
-		case 0:
-			r.spawnZone("boss_slam", nil, -1, true, target.x, target.y, 2.6, 1.2, 0.35, 0, slamDmg, 0)
-			for i := 0; i < 2; i++ {
-				ox := (r.nextRandFloat() - 0.5) * 7
-				oy := (r.nextRandFloat() - 0.5) * 7
-				zx, zy := r.clampToTeamArena(m.team, target.x+ox, target.y+oy)
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.2, 1.2, 0.35, 0, slamDmg, 0)
-			}
-		case 1:
-			for i := -4; i <= 4; i++ {
-				r.fireHostileOrb(m, ang+float64(i)*0.2, 5.0, m.spec.TouchDmg/2, "preserved-ui__icon_talisman")
-			}
-		case 2:
-			for i := 0; i < 3; i++ {
-				a := float64(i) * 2 * math.Pi / 3
-				r.pendingMonsters = append(r.pendingMonsters,
-					r.newMonster(NormalMonsters[0], 1.0, m.x+float32(math.Cos(a))*1.8, m.y+float32(math.Sin(a))*1.8, m.team))
-			}
-		}
-		m.pattern++
+	prof := resolveBossProfile(m.spec.ActorID)
+	sit := r.evaluateBossSituation(m, prof)
+	if target != nil {
+		sit.target = target
+		sit.dist = dist2D(m.x, m.y, target.x, target.y)
+		sit.ang = ang
 	}
+	if sit.target == nil {
+		return
+	}
+	r.bossActionWithSit(m, sit.target, ang, sit, prof)
 }
