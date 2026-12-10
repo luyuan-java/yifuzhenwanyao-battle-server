@@ -418,7 +418,14 @@ func BuildUpgradeCardsForMode(levels map[string]int, seed int64, cloneWeaponID s
 		eligible = append(eligible, u)
 	}
 	if len(eligible) == 0 {
-		eligible = append(eligible, UpgradePool[:3]...)
+		return []protocol.UpgradeCardView{{
+			UpgradeID:   "bonus_recover_qi",
+			Title:       "聚灵回元",
+			Description: "功法圆满：立即恢复 25% 气血并凝聚 25 灵石",
+			IconID:      "original-base__item_regen",
+			Category:    "consumable",
+			NextLevel:   1,
+		}}
 	}
 	n := len(eligible)
 	chosen := make([]protocol.UpgradeCardView, 0, 3)

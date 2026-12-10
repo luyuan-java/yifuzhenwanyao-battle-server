@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"math"
 	"testing"
 
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
@@ -390,5 +391,157 @@ func TestRotationModesCloneGuardFurnaceAndPolarityDoufaFairPreset(t *testing.T) 
 	}
 	if rp.polarity != "yin" {
 		t.Fatalf("polarity_doufa must flip to yin after 25s, got %s", rp.polarity)
+	}
+}
+
+func TestInputRejectsNonFiniteVector(t *testing.T) {
+	r := newTestRoom(t, ModeCoop, 5, "p1")
+	p := r.players["p1"]
+
+	for _, tc := range []struct{ x, y float32 }{
+		{float32(math.NaN()), 0},
+		{0, float32(math.Inf(1))},
+		{float32(math.Inf(-1)), float32(math.Inf(1))},
+		{1e38, 1e38},
+	} {
+		r.handleClientMsg("p1", protocol.ClientMessage{Type: "input", MoveX: tc.x, MoveY: tc.y})
+		r.stepSimulation()
+		if math.IsNaN(float64(p.inputX)) || math.IsInf(float64(p.inputX), 0) ||
+			math.IsNaN(float64(p.inputY)) || math.IsInf(float64(p.inputY), 0) ||
+			math.IsNaN(float64(p.x)) || math.IsInf(float64(p.x), 0) ||
+			math.IsNaN(float64(p.y)) || math.IsInf(float64(p.y), 0) {
+			t.Fatalf("non-finite input (%v,%v) poisoned player state: in=(%v,%v) pos=(%v,%v)", tc.x, tc.y, p.inputX, p.inputY, p.x, p.y)
+		}
+	}
+}
+
+func TestAbandonedRoomTimeoutCooldownFloorAndPickupCompaction(t *testing.T) {
+	// 1. 空房（从未连入）超阈值自动回收并回调 onSettled
+	settledID := ""
+	rEmpty := NewBattleRoom(protocol.CreateSessionRequest{MatchID: "m_empty", RoomID: "r_empty", Mode: ModeCoop, MaxPlayers: 5}, "s", func(id string) {
+		settledID = id
+	})
+	rEmpty.Stop()
+	<-rEmpty.stopped
+	rEmpty.abandonedTimeoutSec = 0.25
+	stopped := false
+	for i := 0; i < 10; i++ {
+		if rEmpty.stepTickLocked() {
+			stopped = true
+			break
+		}
+	}
+	if !stopped || settledID != "r_empty" {
+		t.Fatalf("abandoned unsettled empty room must stop and invoke onSettled, stopped=%v id=%q", stopped, settledID)
+	}
+
+	// 2. passive_cooldown 不得回退低于 0.45 的既得减冷却加成 + 满级升级池不溢出 MaxLevel
+	r := newTestRoom(t, ModeCoop, 5, "p1")
+	p := r.players["p1"]
+	p.cooldownMult = 0.40
+	p.pendingOffer = &protocol.UpgradeOfferView{
+		OfferID: 1,
+		Choices: []protocol.UpgradeCardView{{UpgradeID: "passive_cooldown", NextLevel: 2}},
+	}
+	r.applyUpgradeChoice(p, "passive_cooldown")
+	if p.cooldownMult > 0.401 {
+		t.Fatalf("passive_cooldown regressed lower cooldownMult from 0.40 to %.3f", p.cooldownMult)
+	}
+
+	for _, u := range UpgradePool {
+		p.upgradeLevels[u.ID] = u.MaxLevel
+	}
+	cards := BuildUpgradeCardsForMode(p.upgradeLevels, 123, "")
+	if len(cards) != 1 || cards[0].UpgradeID != "bonus_recover_qi" {
+		t.Fatalf("maxed upgrade pool should emit bonus_recover_qi fallback instead of exceeding MaxLevel, got %+v", cards)
+	}
+	p.hp = 10
+	coinsBefore := p.coinsCollected
+	p.pendingOffer = &protocol.UpgradeOfferView{OfferID: 2, Choices: cards}
+	r.applyUpgradeChoice(p, "bonus_recover_qi")
+	if p.hp <= 10 || p.coinsCollected != coinsBefore+25 {
+		t.Fatalf("bonus_recover_qi should heal and grant coins cleanly, hp=%d coinsDelta=%d", p.hp, p.coinsCollected-coinsBefore)
+	}
+	for _, u := range UpgradePool {
+		if p.upgradeLevels[u.ID] > u.MaxLevel {
+			t.Fatalf("upgrade %s exceeded MaxLevel %d: got %d", u.ID, u.MaxLevel, p.upgradeLevels[u.ID])
+		}
+	}
+
+	// 3. 掉落物超过上限时无损归并，总数受控且总经验/灵石守恒
+	totalVal := 0
+	for i := 0; i < maxPickupsInArena+45; i++ {
+		val := 5 + (i % 4)
+		totalVal += val
+		r.appendPickup(&pickupState{entityID: int64(2000 + i), kind: "xp", spriteID: "original-base__item_magnet", x: 1, y: 1, value: val})
+	}
+	if len(r.pickups) > maxPickupsInArena {
+		t.Fatalf("pickups exceeded arena cap %d: got %d", maxPickupsInArena, len(r.pickups))
+	}
+	keptVal := 0
+	for _, pk := range r.pickups {
+		keptVal += pk.value
+	}
+	if keptVal != totalVal {
+		t.Fatalf("compacted pickups lost XP value: expected %d got %d", totalVal, keptVal)
+	}
+}
+
+func TestDoufaSnapshotIsolationWave8ScalingAndGuardFurnaceBossSkills(t *testing.T) {
+	// 1. 斗法快照按阵营过滤怪物、弹幕、掉落、红圈
+	rd := NewBattleRoom(protocol.CreateSessionRequest{
+		MatchID: "m_iso", RoomID: "r_iso", Mode: ModeDoufa, MaxPlayers: 4, ExpectedPlayerIDs: []string{"t0", "t1"},
+	}, "s", nil)
+	rd.Stop()
+	<-rd.stopped
+	rd.handleJoin(ticket.BattleClaims{RoomID: rd.roomID, PlayerID: "t0", Nickname: "t0", HeroID: "hero_daotong"}, nil)
+	rd.handleJoin(ticket.BattleClaims{RoomID: rd.roomID, PlayerID: "t1", Nickname: "t1", HeroID: "hero_daotong"}, nil)
+	rd.monsters = append(rd.monsters, rd.newMonster(NormalMonsters[0], 1, -70, 0, 0), rd.newMonster(NormalMonsters[0], 1, 70, 0, 1))
+	rd.appendPickup(&pickupState{entityID: 8001, kind: "xp", x: -70, y: 1, value: 5})
+	rd.appendPickup(&pickupState{entityID: 8002, kind: "xp", x: 70, y: 1, value: 5})
+	rd.spawnZone("boss_slam", nil, 0, true, -70, 2, 2.0, 0.5, 0.5, 0, 10, 0)
+	rd.spawnZone("boss_slam", nil, 1, true, 70, 2, 2.0, 0.5, 0.5, 0, 10, 0)
+
+	snap0 := rd.buildSnapshotForTeam(0)
+	snap1 := rd.buildSnapshotForTeam(1)
+	if len(snap0.Monsters) != 1 || snap0.Monsters[0].X > 0 || len(snap0.Pickups) != 1 || snap0.Pickups[0].X > 0 || len(snap0.Zones) != 1 || snap0.Zones[0].X > 0 {
+		t.Fatalf("team 0 snapshot leaked enemy-side entities: m=%+v p=%+v z=%+v", snap0.Monsters, snap0.Pickups, snap0.Zones)
+	}
+	if len(snap1.Monsters) != 1 || snap1.Monsters[0].X < 0 || len(snap1.Pickups) != 1 || snap1.Pickups[0].X < 0 || len(snap1.Zones) != 1 || snap1.Zones[0].X < 0 {
+		t.Fatalf("team 1 snapshot leaked enemy-side entities: m=%+v p=%+v z=%+v", snap1.Monsters, snap1.Pickups, snap1.Zones)
+	}
+
+	// 2. 第 8 波关底 Boss 按队伍人数平滑缩放（单人 1.0，四人更高）
+	rSolo := newTestRoom(t, ModeCoop, 5, "s1")
+	rSolo.wave = maxWaveNormal
+	rSolo.stepSpawning()
+	rQuad := newTestRoom(t, ModeCoop, 5, "q1", "q2", "q3", "q4")
+	rQuad.wave = maxWaveNormal
+	rQuad.stepSpawning()
+	var soloBossHp, quadBossHp int
+	for _, m := range rSolo.monsters {
+		if m.spec.IsBoss {
+			soloBossHp = m.maxHp
+		}
+	}
+	for _, m := range rQuad.monsters {
+		if m.spec.IsBoss {
+			quadBossHp = m.maxHp
+		}
+	}
+	if soloBossHp == 0 || quadBossHp <= soloBossHp {
+		t.Fatalf("expected 4-player wave 8 boss maxHp > solo maxHp, got solo=%d quad=%d", soloBossHp, quadBossHp)
+	}
+
+	// 3. 护炉守阵中 Boss 朝灵炉推进时仍会对附近修士施法 + 铜铃卫支持次要铜铃弹幕技能
+	rg := newTestRoom(t, ModeGuardFurnace, 5, "g1")
+	rg.players["g1"].x, rg.players["g1"].y = 6.0, 0 // 离炉比 Boss 更远或 Boss 更贴近炉
+	boss := rg.newMonster(MiniBossSpec, 1, 2.0, 0, 0)
+	boss.actionCd = 0
+	boss.bossAI.skillCds = [3]float32{4.0, 0, 4.0} // 主砸地在冷却，应释放 6 向铜铃弹幕
+	rg.monsters = append(rg.monsters, boss)
+	rg.stepMonsters()
+	if len(rg.projectiles) < 6 {
+		t.Fatalf("guard_furnace boss should still cast secondary multi-skill projectiles while marching on furnace, got proj=%d", len(rg.projectiles))
 	}
 }

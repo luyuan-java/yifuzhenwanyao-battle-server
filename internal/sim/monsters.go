@@ -28,7 +28,7 @@ func (r *BattleRoom) stepSpawning() {
 			r.bossSpawnedWaves[r.wave] = true
 			r.spawnMonster(MiniBossSpec, 1.0+float32(r.wave-1)*0.16)
 		}
-		if r.wave == 6 && !r.bossSpawnedWaves[r.wave] {
+		if r.wave == 6-earlyShift && !r.bossSpawnedWaves[r.wave] {
 			r.bossSpawnedWaves[r.wave] = true
 			r.spawnMonster(BossLanternSpiritSpec, 1.0+float32(r.wave-1)*0.16)
 		}
@@ -38,7 +38,8 @@ func (r *BattleRoom) stepSpawning() {
 			if r.weeklyAffix.Index%2 == 1 {
 				stageBoss = BossThunderDrakeSpec
 			}
-			r.spawnMonster(stageBoss, 1.0)
+			stageScale := float32(1.0) + float32(maxInt(0, len(r.players)-1))*0.35
+			r.spawnMonster(stageBoss, stageScale)
 		}
 		if r.wave > maxWaveNormal && r.wave%2 == 0 && !r.bossSpawnedWaves[r.wave] {
 			r.bossSpawnedWaves[r.wave] = true
@@ -151,7 +152,7 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 	// 掉落经验珠与元宝/宝箱（首领/精英按在场人数掉多个法宝宝箱，5 人开黑人人有份；坐标保证在场地内）
 	px, py := r.clampToTeamArena(m.team, m.x, m.y)
 	r.nextEntityID++
-	r.pickups = append(r.pickups, &pickupState{
+	r.appendPickup(&pickupState{
 		entityID: r.nextEntityID,
 		kind:     "xp",
 		spriteID: "original-base__item_magnet",
@@ -168,7 +169,7 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 			ang := float64(i) * 2 * math.Pi / float64(chests)
 			cx, cy := r.clampToTeamArena(m.team, px+float32(math.Cos(ang))*0.9, py+float32(math.Sin(ang))*0.9)
 			r.nextEntityID++
-			r.pickups = append(r.pickups, &pickupState{
+			r.appendPickup(&pickupState{
 				entityID: r.nextEntityID,
 				kind:     "chest",
 				spriteID: "original-base__chest_closed",
@@ -193,7 +194,7 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 	} else if r.nextRandFloat() < 0.35 {
 		cx, cy := r.clampToTeamArena(m.team, px+0.35, py-0.25)
 		r.nextEntityID++
-		r.pickups = append(r.pickups, &pickupState{
+		r.appendPickup(&pickupState{
 			entityID: r.nextEntityID,
 			kind:     "coin",
 			spriteID: "original-base__item_regen",
@@ -267,7 +268,7 @@ func (r *BattleRoom) fireHostileOrb(m *monsterState, ang float64, speed float32,
 		radius:   0.45,
 		ttlSec:   3.2,
 		hostile:  true,
-		team:     -1,
+		team:     m.team,
 	})
 }
 

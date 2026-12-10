@@ -78,12 +78,12 @@ func resolveBossProfile(actorID string) bossProfile {
 			leadSec: 0.70, leadError: 0.40, baseActionCd: 3.0,
 			skillBaseCds: [3]float32{6.8, 5.8, 7.2},
 		}
-	case MiniBossSpec.ActorID: // 铜铃卫：重装占中压迫流
+	case MiniBossSpec.ActorID: // 铜铃卫：重装占中压迫流（主招砸地优先 + 次要铜铃震波与召唤）
 		return bossProfile{
 			preferredMinDist: 1.8, preferredMaxDist: 4.4,
 			interceptWeight: 0.60, lowHpFocusBonus: 1.0, centerBias: 0.45,
-			leadSec: 0.48, leadError: 0.55, baseActionCd: 3.6,
-			skillBaseCds: [3]float32{3.6, 3.6, 3.6},
+			leadSec: 0.48, leadError: 0.55, baseActionCd: 2.8,
+			skillBaseCds: [3]float32{4.2, 5.2, 8.5},
 		}
 	default: // 玄坛石尊：阵地指挥官节奏流
 		return bossProfile{
@@ -577,9 +577,15 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 		ai.hasTargetAng = true
 	}
 
-	// 释放技能（效用打分 + Q/W/E 独立冷却）
-	if m.actionCd <= 0 && ai.recoverSec <= 0 && d < 15 && target != nil && !targetIsFurnace {
-		r.bossActionWithSit(m, target, ang, sit, prof)
+	// 释放技能（效用打分 + Q/W/E 独立冷却；护炉模式下对靠近修士照常施法而不哑火）
+	skillDist := d
+	skillAng := ang
+	if target != nil && targetIsFurnace {
+		skillDist = dist2D(m.x, m.y, target.x, target.y)
+		skillAng = math.Atan2(float64(target.y-m.y), float64(target.x-m.x))
+	}
+	if m.actionCd <= 0 && ai.recoverSec <= 0 && skillDist < 15 && target != nil {
+		r.bossActionWithSit(m, target, skillAng, sit, prof)
 	}
 
 	// 玩家式 Steering 走位
@@ -769,6 +775,18 @@ func (r *BattleRoom) selectBossSkill(m *monsterState, sit bossSituation, prof bo
 
 	// Skill 2（按各首领独有机制打分）
 	switch m.spec.ActorID {
+	case MiniBossSpec.ActorID:
+		if ai.skillCds[0] <= 0 {
+			scores[0] += 5.0 // 铜铃卫起手与重锤窗口优先砸地，冷却间隙穿插震波或召卫
+		}
+		if sit.dist >= 3.0 && sit.dist <= 9.5 {
+			scores[1] += 1.4
+		}
+		if sit.allyMinions < 2 {
+			scores[2] += 1.2
+		} else if sit.allyMinions >= 4 {
+			scores[2] -= 1.5
+		}
 	case BossLanternSpiritSpec.ActorID: // 召远程护卫 + 6% 自疗
 		if hpRatio < 0.78 {
 			scores[2] += 2.6 + (0.78-hpRatio)*2.5
@@ -853,24 +871,6 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 	}
 	aimAng := math.Atan2(float64(aimY-m.y), float64(aimX-m.x))
 
-	if m.spec.ActorID == MiniBossSpec.ActorID {
-		m.actionCd = prof.baseActionCd * phaseCdMult * jitter
-		ai.skillCds[0] = prof.skillBaseCds[0] * phaseCdMult
-		if sit.punishingRevive {
-			r.emitBossCallout(m, "想救人？问过我再说！")
-		}
-		r.spawnZone("boss_slam", nil, -1, true, aimX, aimY, 2.4, 1.05, 0.35, 0, slamDmg, 0)
-		// 半血以下有概率接二连封路砸（间隔 0.6s 砸向玩家逃跑方向）
-		if ai.phase >= 1 && r.nextRandFloat() < 0.55 {
-			ai.comboKind = "double_slam"
-			ai.comboDelaySec = 0.60
-			ai.comboTargetX, ai.comboTargetY = aimX, aimY
-		}
-		ai.lastSkill = 0
-		m.pattern++
-		return
-	}
-
 	skill := r.selectBossSkill(m, sit, prof)
 	ai.skillCds[skill] = prof.skillBaseCds[skill] * phaseCdMult
 	m.actionCd = prof.baseActionCd * phaseCdMult * jitter
@@ -880,6 +880,27 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 	}
 
 	switch m.spec.ActorID {
+	case MiniBossSpec.ActorID:
+		switch skill {
+		case 0: // 铜铃重锤砸地（半血起接二连封路砸）
+			r.spawnZone("boss_slam", nil, m.team, true, aimX, aimY, 2.4, 1.05, 0.35, 0, slamDmg, 0)
+			if ai.phase >= 1 && r.nextRandFloat() < 0.55 {
+				ai.comboKind = "double_slam"
+				ai.comboDelaySec = 0.60
+				ai.comboTargetX, ai.comboTargetY = aimX, aimY
+			}
+		case 1: // 6 向铜铃震波弹幕
+			for i := 0; i < 6; i++ {
+				r.fireHostileOrb(m, aimAng+float64(i)*math.Pi/3.0, 4.4, m.spec.TouchDmg/2, "preserved-ui__icon_talisman")
+			}
+		case 2: // 振铃召唤 2 名铜铃小妖护卫
+			for i := 0; i < 2; i++ {
+				a := aimAng + float64(i*2-1)*0.85
+				r.pendingMonsters = append(r.pendingMonsters,
+					r.newMonster(NormalMonsters[0], 1.0, m.x+float32(math.Cos(a))*1.8, m.y+float32(math.Sin(a))*1.8, m.team))
+			}
+		}
+
 	case BossGoldToadSpec.ActorID:
 		switch skill {
 		case 0: // 金元宝连跳震地（预判轨迹 + 溅落诱饵元宝）
@@ -891,12 +912,12 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 			for i := 0; i < 3; i++ {
 				frac := float32(i+1) / 3.0
 				zx, zy := r.clampToTeamArena(m.team, m.x+(tx-m.x)*frac, m.y+(ty-m.y)*frac)
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.1, 0.9+float32(i)*0.25, 0.35, 0, slamDmg, 0)
+				r.spawnZone("boss_slam", nil, m.team, true, zx, zy, 2.1, 0.9+float32(i)*0.25, 0.35, 0, slamDmg, 0)
 			}
 			// 元宝略微抛向玩家侧前方，诱惑贪刀
 			cx, cy := r.clampToTeamArena(m.team, m.x+float32(math.Cos(aimAng))*1.4, m.y+float32(math.Sin(aimAng))*1.4)
 			r.nextEntityID++
-			r.pickups = append(r.pickups, &pickupState{entityID: r.nextEntityID, kind: "coin", spriteID: "original-base__item_regen", x: cx, y: cy, value: 12})
+			r.appendPickup(&pickupState{entityID: r.nextEntityID, kind: "coin", spriteID: "original-base__item_regen", x: cx, y: cy, value: 12})
 			ai.baitCoinX, ai.baitCoinY, ai.baitCoinSec = cx, cy, 6.5
 		case 1: // 八方招财铜钱弹幕环（按目标移动切线旋角，封横移）
 			spd := float32(4.6)
@@ -925,7 +946,7 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 			for i := 0; i < 4; i++ {
 				a := rot + float64(i)*math.Pi/2.0
 				zx, zy := r.clampToTeamArena(m.team, aimX+float32(math.Cos(a))*2.3, aimY+float32(math.Sin(a))*2.3)
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.0, 1.05, 0.40, 0, slamDmg, 0)
+				r.spawnZone("boss_slam", nil, m.team, true, zx, zy, 2.0, 1.05, 0.40, 0, slamDmg, 0)
 			}
 		case 1: // 双旋红莲灯火 10 球扇 + 概率接二段封走位火灯
 			for i := -4; i <= 5; i++ {
@@ -958,7 +979,7 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 					continue
 				}
 				px, py := r.predictBossAim(m, pl, 0.45, 0.45)
-				r.spawnZone("boss_slam", nil, -1, true, px, py, 2.5, 1.15, 0.40, 0, slamDmg, 0)
+				r.spawnZone("boss_slam", nil, m.team, true, px, py, 2.5, 1.15, 0.40, 0, slamDmg, 0)
 			}
 		case 1: // 11 道雷霆宽扇齐射 + 阶段 1 后补一段封路天雷
 			for i := -5; i <= 5; i++ {
@@ -974,17 +995,17 @@ func (r *BattleRoom) bossActionWithSit(m *monsterState, target *playerState, ang
 			m.windup = 0.65
 			ai.dashLockAng = aimAng
 			ai.dashLockSet = true
-			r.spawnZone("boss_slam", nil, -1, true, aimX, aimY, 2.4, 1.25, 0.35, 0, slamDmg, 0)
+			r.spawnZone("boss_slam", nil, m.team, true, aimX, aimY, 2.4, 1.25, 0.35, 0, slamDmg, 0)
 		}
 
 	default: // StageBossSpec 玄坛石尊
 		switch skill {
 		case 0: // 战术三连砸地：主落点压预判位，另两圈夹击左右侧翼（留出后撤/反侧生路）
-			r.spawnZone("boss_slam", nil, -1, true, aimX, aimY, 2.5, 1.15, 0.35, 0, slamDmg, 0)
+			r.spawnZone("boss_slam", nil, m.team, true, aimX, aimY, 2.5, 1.15, 0.35, 0, slamDmg, 0)
 			for _, side := range []float64{-0.95, 0.95} {
 				a := aimAng + side
 				zx, zy := r.clampToTeamArena(m.team, aimX+float32(math.Cos(a))*3.2, aimY+float32(math.Sin(a))*3.2)
-				r.spawnZone("boss_slam", nil, -1, true, zx, zy, 2.1, 1.25, 0.35, 0, slamDmg, 0)
+				r.spawnZone("boss_slam", nil, m.team, true, zx, zy, 2.1, 1.25, 0.35, 0, slamDmg, 0)
 			}
 		case 1: // 9 球扇 + 概率二段封路砸
 			for i := -4; i <= 4; i++ {

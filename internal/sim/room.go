@@ -31,7 +31,9 @@ const (
 	gaugeMax       = 100
 	pvpDamageScale = float32(0.5)
 	duelOfferLimit = float32(8.0) // 1v1 选卡最长暂停 8 秒，超时自动选首张防挂机拖平
-	pvpWaitLimit   = float32(5.0) // 斗法等齐预期队员最多 5 秒，避免掉线一人卡死开局
+	pvpWaitLimit          = float32(5.0) // 斗法等齐预期队员最多 5 秒，避免掉线一人卡死开局
+	defaultAbandonedEmpty = float32(90.0)
+	maxPickupsInArena     = 160
 )
 
 // ClientSink 封装单个已连接客户端的串行发送队列（Actor 边界：禁止房间循环直接阻塞写 socket）。
@@ -322,8 +324,9 @@ type BattleRoom struct {
 	projectiles      []*projectileState
 	pickups          []*pickupState
 	shrines          []*shrineState
-	rngState         uint64
-	idleEmptySec     float32
+	rngState            uint64
+	idleEmptySec        float32
+	abandonedTimeoutSec float32
 }
 
 func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSettled func(roomID string)) *BattleRoom {
@@ -406,8 +409,9 @@ func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSet
 		furnaceMaxHp:     furnaceMaxHp,
 		polarity:         polarity,
 		useFreePreset:    IsFairPresetMode(mode),
-		players:          make(map[string]*playerState),
-		rngState:         uint64(now.UnixNano()) | 1,
+		players:             make(map[string]*playerState),
+		rngState:            uint64(now.UnixNano()) | 1,
+		abandonedTimeoutSec: defaultAbandonedEmpty,
 	}
 	if !IsPvpMode(mode) && weekly.ID == "wuxing_huo" {
 		r.earlyBoss = true
@@ -506,16 +510,39 @@ func (r *BattleRoom) run() {
 			}
 			r.handleCommand(cmd)
 		case <-ticker.C:
-			r.stepSimulation()
-			if r.settled && r.connectedCount() == 0 {
-				r.idleEmptySec += tickDeltaSec
-				if r.idleEmptySec >= 3.0 {
-					r.closeAllSinks()
-					return
-				}
+			if r.stepTickLocked() {
+				return
 			}
 		}
 	}
+}
+
+func (r *BattleRoom) stepTickLocked() bool {
+	r.stepSimulation()
+	if r.connectedCount() == 0 {
+		r.idleEmptySec += tickDeltaSec
+		timeout := float32(3.0)
+		if !r.settled {
+			timeout = r.abandonedTimeoutSec
+			if timeout <= 0 {
+				timeout = defaultAbandonedEmpty
+			}
+		}
+		if r.idleEmptySec >= timeout {
+			if !r.settled {
+				if len(r.players) > 0 {
+					r.settleMatch("abandoned")
+				} else if r.onSettled != nil {
+					r.onSettled(r.roomID)
+				}
+			}
+			r.closeAllSinks()
+			return true
+		}
+	} else {
+		r.idleEmptySec = 0
+	}
+	return false
 }
 
 func (r *BattleRoom) handleCommand(cmd roomCommand) {
@@ -666,7 +693,7 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 	reconnectClaims.ExpiresAtUnix = time.Now().Add(2 * time.Hour).Unix()
 	reconnectTok, _ := ticket.Sign(reconnectClaims, r.sharedSecret)
 
-	snap := r.buildSnapshot()
+	snap := r.buildSnapshotForTeam(p.team)
 	r.sendToPlayer(p, protocol.ServerEnvelope{
 		Type:           "welcome",
 		ServerTimeMs:   time.Now().UnixMilli(),
@@ -694,13 +721,24 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 			PlayerID:     playerID,
 		})
 	case "input":
-		mag := float32(math.Hypot(float64(msg.MoveX), float64(msg.MoveY)))
+		mx, my := float64(msg.MoveX), float64(msg.MoveY)
+		if math.IsNaN(mx) || math.IsInf(mx, 0) || math.IsNaN(my) || math.IsInf(my, 0) {
+			p.inputX = 0
+			p.inputY = 0
+			return
+		}
+		mag := math.Hypot(mx, my)
+		if math.IsNaN(mag) || math.IsInf(mag, 0) {
+			p.inputX = 0
+			p.inputY = 0
+			return
+		}
 		if mag > 1.0 {
-			p.inputX = msg.MoveX / mag
-			p.inputY = msg.MoveY / mag
+			p.inputX = float32(mx / mag)
+			p.inputY = float32(my / mag)
 		} else {
-			p.inputX = msg.MoveX
-			p.inputY = msg.MoveY
+			p.inputX = float32(mx)
+			p.inputY = float32(my)
 		}
 	case "choose_upgrade":
 		r.applyUpgradeChoice(p, msg.UpgradeID)
@@ -803,12 +841,22 @@ func (r *BattleRoom) applyUpgradeChoice(p *playerState, upgradeID string) {
 	if !valid {
 		return
 	}
+	if upgradeID == "bonus_recover_qi" {
+		p.hp = minInt(p.maxHp, p.hp+maxInt(10, p.maxHp/4))
+		p.coinsCollected += 25
+		p.pendingOffer = nil
+		p.offerWaitSec = 0
+		return
+	}
 	p.upgradeLevels[upgradeID]++
 	switch upgradeID {
 	case "passive_damage":
 		p.damageMult += 0.20
 	case "passive_cooldown":
-		p.cooldownMult = float32(math.Max(0.45, float64(p.cooldownMult)*0.88))
+		nextCd := float32(math.Max(0.40, float64(p.cooldownMult)*0.88))
+		if nextCd < p.cooldownMult {
+			p.cooldownMult = nextCd
+		}
 	case "passive_proj_count":
 		p.extraProjectiles++
 	case "passive_aoe":
@@ -849,7 +897,7 @@ func (r *BattleRoom) stepSimulation() {
 
 	// 1v1 演武：任一方选卡即双双暂停（最多 8 秒自动选首张，杜绝快手偷杀与拖平）；其余模式沿用全员选卡暂停
 	if r.shouldPauseForUpgrade() {
-		if r.tick%2 == 0 {
+		if r.tick%4 == 0 {
 			r.broadcastSnapshot()
 		}
 		return
@@ -950,8 +998,8 @@ func (r *BattleRoom) stepSimulation() {
 			}
 		}
 		aliveCount := 0
-		for _, p := range r.players {
-			if !p.downed {
+		for _, pid := range r.playerOrder {
+			if !r.players[pid].downed {
 				aliveCount++
 			}
 		}
@@ -998,14 +1046,28 @@ func (r *BattleRoom) shouldPauseForUpgrade() bool {
 }
 
 func (r *BattleRoom) broadcastSnapshot() {
-	snap := r.buildSnapshot()
-	r.broadcast(protocol.ServerEnvelope{
-		Type:         "snapshot",
-		ServerTimeMs: time.Now().UnixMilli(),
-		MatchID:      r.matchID,
-		RoomID:       r.roomID,
-		Snapshot:     &snap,
-	})
+	nowMs := time.Now().UnixMilli()
+	if !IsDoufaMode(r.mode) {
+		snap := r.buildSnapshotForTeam(-1)
+		r.broadcast(protocol.ServerEnvelope{
+			Type:         "snapshot",
+			ServerTimeMs: nowMs,
+			MatchID:      r.matchID,
+			RoomID:       r.roomID,
+			Snapshot:     &snap,
+		})
+		return
+	}
+	for team := 0; team < 2; team++ {
+		snap := r.buildSnapshotForTeam(team)
+		r.broadcastToTeam(team, protocol.ServerEnvelope{
+			Type:         "snapshot",
+			ServerTimeMs: nowMs,
+			MatchID:      r.matchID,
+			RoomID:       r.roomID,
+			Snapshot:     &snap,
+		})
+	}
 }
 
 func (r *BattleRoom) teamCenterX(team int) float32 {
@@ -1149,6 +1211,65 @@ func (r *BattleRoom) stepPlayers() {
 	}
 }
 
+func (r *BattleRoom) appendPickup(pk *pickupState) {
+	if pk == nil {
+		return
+	}
+	r.pickups = append(r.pickups, pk)
+	r.compactPickups()
+}
+
+// compactPickups 将超出上限的旧灵石/经验珠无损归并到同半区邻近同类掉落中，保住总收益同时抑制长局包体膨胀。
+func (r *BattleRoom) compactPickups() {
+	if len(r.pickups) <= maxPickupsInArena {
+		return
+	}
+	targetIdx := make(map[string]int, 4)
+	for i := len(r.pickups) - 1; i >= 0; i-- {
+		pk := r.pickups[i]
+		if pk.kind != "xp" && pk.kind != "coin" {
+			continue
+		}
+		side := "R"
+		if pk.x < 0 {
+			side = "L"
+		}
+		key := pk.kind + side
+		if _, ok := targetIdx[key]; !ok {
+			targetIdx[key] = i
+		}
+	}
+	for len(r.pickups) > maxPickupsInArena {
+		removed := false
+		for i, pk := range r.pickups {
+			if pk.kind != "xp" && pk.kind != "coin" {
+				continue
+			}
+			side := "R"
+			if pk.x < 0 {
+				side = "L"
+			}
+			tIdx, ok := targetIdx[pk.kind+side]
+			if !ok || tIdx == i || tIdx >= len(r.pickups) {
+				continue
+			}
+			r.pickups[tIdx].value += pk.value
+			r.pickups = append(r.pickups[:i], r.pickups[i+1:]...)
+			// 移除了索引 i (< tIdx)，重算或偏移所有记录索引
+			for k, v := range targetIdx {
+				if v > i {
+					targetIdx[k] = v - 1
+				}
+			}
+			removed = true
+			break
+		}
+		if !removed {
+			break
+		}
+	}
+}
+
 func (r *BattleRoom) stepPickups() {
 	kept := r.pickups[:0]
 	for _, pk := range r.pickups {
@@ -1250,7 +1371,8 @@ func (r *BattleRoom) stepShrines() {
 			continue
 		}
 		inside := 0
-		for _, p := range r.players {
+		for _, pid := range r.playerOrder {
+			p := r.players[pid]
 			if !p.downed && dist2D(p.x, p.y, s.x, s.y) <= s.radius {
 				inside++
 			}
@@ -1260,7 +1382,8 @@ func (r *BattleRoom) stepShrines() {
 			if s.progress >= 1.0 {
 				s.progress = 1.0
 				s.completed = true
-				for _, p := range r.players {
+				for _, pid := range r.playerOrder {
+					p := r.players[pid]
 					p.shrinesCompleted++
 					p.coinsCollected += int(20 * r.rewardMult)
 					if !p.downed {
@@ -1392,7 +1515,24 @@ func (r *BattleRoom) postSettlementCallback(summary protocol.SettlementSummary) 
 	log.Printf("settlement callback failed after retries match=%s url=%s", r.matchID, r.platformCallback)
 }
 
+func (r *BattleRoom) entityVisibleToTeam(filterTeam, entityTeam int, x float32) bool {
+	if filterTeam < 0 || !IsDoufaMode(r.mode) {
+		return true
+	}
+	if entityTeam >= 0 {
+		return entityTeam == filterTeam
+	}
+	if filterTeam == 0 {
+		return x < 0
+	}
+	return x >= 0
+}
+
 func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
+	return r.buildSnapshotForTeam(-1)
+}
+
+func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapshot {
 	players := make([]protocol.PlayerView, 0, len(r.playerOrder))
 	for _, pid := range r.playerOrder {
 		p := r.players[pid]
@@ -1491,6 +1631,9 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 	}
 	monsters := make([]protocol.MonsterView, 0, len(r.monsters))
 	for _, m := range r.monsters {
+		if !r.entityVisibleToTeam(filterTeam, m.team, m.x) {
+			continue
+		}
 		monsters = append(monsters, protocol.MonsterView{
 			EntityID:   m.entityID,
 			ActorID:    m.spec.ActorID,
@@ -1508,6 +1651,9 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 	}
 	projectiles := make([]protocol.ProjectileView, 0, len(r.projectiles))
 	for _, pr := range r.projectiles {
+		if !r.entityVisibleToTeam(filterTeam, pr.team, pr.x) {
+			continue
+		}
 		projectiles = append(projectiles, protocol.ProjectileView{
 			EntityID:  pr.entityID,
 			SpriteID:  pr.spriteID,
@@ -1522,6 +1668,9 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 	}
 	pickups := make([]protocol.PickupView, 0, len(r.pickups))
 	for _, pk := range r.pickups {
+		if !r.entityVisibleToTeam(filterTeam, -1, pk.x) {
+			continue
+		}
 		pickups = append(pickups, protocol.PickupView{
 			EntityID: pk.entityID,
 			Kind:     pk.kind,
@@ -1545,6 +1694,9 @@ func (r *BattleRoom) buildSnapshot() protocol.BattleSnapshot {
 	}
 	zones := make([]protocol.ZoneView, 0, len(r.zones))
 	for _, z := range r.zones {
+		if !r.entityVisibleToTeam(filterTeam, z.team, z.x) {
+			continue
+		}
 		zones = append(zones, protocol.ZoneView{
 			EntityID:      z.entityID,
 			Kind:          z.kind,
@@ -1655,7 +1807,8 @@ func (r *BattleRoom) closeAllSinks() {
 func (r *BattleRoom) findNearestAlivePlayerOnTeam(team int, x, y float32) *playerState {
 	var best *playerState
 	bestD := float32(math.MaxFloat32)
-	for _, p := range r.players {
+	for _, pid := range r.playerOrder {
+		p := r.players[pid]
 		if p.downed {
 			continue
 		}

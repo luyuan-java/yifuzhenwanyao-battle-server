@@ -264,9 +264,9 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 			}
 			n := 2 + lvl/2 + extra
 			for i := 0; i < n; i++ {
-				pr := r.newProjectile(p, sprite, 0, 0, dmg*7/10, 0.7, 3.0)
+				pr := r.newProjectile(p, sprite, 0, 0, dmg*7/10, 0.85, 3.0)
 				pr.orbit = true
-				pr.orbitRad = 2.1
+				pr.orbitRad = 1.85
 				pr.orbitAng = float64(i) * 2 * math.Pi / float64(n)
 				pr.pierce = 999
 			}
@@ -294,7 +294,7 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 			if evolved {
 				heal *= 2
 			}
-			r.spawnZone("heal", p, p.team, false, p.x, p.y, 2.6*aoe, 0, 3.0, 0.5, maxInt(1, dmg/4), heal)
+			r.spawnZone("heal", p, p.team, false, p.x, p.y, 2.6*aoe, 0, 3.0, 0.5, maxInt(1, dmg*2/5), heal)
 		case "weapon_book": // 八卦镇妖阵：脚下周期脉冲压制
 			if p.volley%3 != 1 {
 				continue
@@ -357,7 +357,8 @@ func (r *BattleRoom) stepProjectiles() {
 
 		consumed := false
 		if proj.hostile {
-			for _, p := range r.players {
+			for _, pid := range r.playerOrder {
+				p := r.players[pid]
 				if !p.downed && dist2D(proj.x, proj.y, p.x, p.y) <= proj.radius+0.35 {
 					r.damagePlayer(p, proj.damage, nil)
 					consumed = true
@@ -399,7 +400,8 @@ func (r *BattleRoom) stepProjectiles() {
 				}
 			}
 			if !consumed && duel {
-				for _, e := range r.players {
+				for _, pid := range r.playerOrder {
+					e := r.players[pid]
 					if e.team == proj.team || e.downed || proj.hitPlayerCds[e.playerID] > 0 {
 						continue
 					}
@@ -458,7 +460,8 @@ func (r *BattleRoom) stepZones() {
 
 func (r *BattleRoom) applyZone(z *zoneState) {
 	if z.hostile {
-		for _, p := range r.players {
+		for _, pid := range r.playerOrder {
+			p := r.players[pid]
 			if !p.downed && dist2D(z.x, z.y, p.x, p.y) <= z.radius {
 				r.damagePlayer(p, z.damage, nil)
 			}
@@ -476,7 +479,8 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 			}
 		}
 	}
-	for _, p := range r.players {
+	for _, pid := range r.playerOrder {
+		p := r.players[pid]
 		if p.downed || dist2D(z.x, z.y, p.x, p.y) > z.radius {
 			continue
 		}
