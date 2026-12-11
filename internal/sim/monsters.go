@@ -3,6 +3,9 @@ package sim
 import (
 	"fmt"
 	"math"
+	"time"
+
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
 )
 
 func (r *BattleRoom) clampToTeamArena(team int, x, y float32) (float32, float32) {
@@ -135,7 +138,9 @@ func (r *BattleRoom) spawnMonster(spec MonsterSpec, scale float32) {
 func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 	r.totalKills++
 	killerTeam := m.team
-	if killer, ok := r.players[killerID]; ok {
+	var killer *playerState
+	if k, ok := r.players[killerID]; ok {
+		killer = k
 		killer.kills++
 		killerTeam = killer.team
 		if killer.lifestealPerKill > 0 && !killer.downed {
@@ -221,7 +226,7 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 		r.teamGauge[killerTeam] += gauge
 		if r.teamGauge[killerTeam] >= gaugeMax {
 			r.teamGauge[killerTeam] = 0
-			r.sendEliteTo(1 - killerTeam)
+			r.sendEliteTo(1-killerTeam, killer)
 		}
 	}
 	if IsStageBossActor(m.spec.ActorID) && !r.endlessMode && r.phase == "running" && !IsPvpMode(r.mode) && r.mode != ModeGuardFurnace {
@@ -231,7 +236,8 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 }
 
 // sendEliteTo 斗法干扰：在目标队伍随机存活玩家附近交替空投精英铜铃卫 / 金甲招财蟾王（严格裁剪在目标队场地内）。
-func (r *BattleRoom) sendEliteTo(team int) {
+// 仅当 sender 装备纯外观『斗法空投喜报 · 财神送福旗』时附带喜庆播报，绝不改变精英血量/伤害等任何数值。
+func (r *BattleRoom) sendEliteTo(team int, sender *playerState) {
 	var cands []*playerState
 	for _, p := range r.players {
 		if p.team == team && !p.downed {
@@ -253,6 +259,19 @@ func (r *BattleRoom) sendEliteTo(team int) {
 	elite := r.newMonster(spec, 0.7+float32(r.wave)*0.08, t.x+offset, t.y, team)
 	elite.elite = true
 	r.pendingMonsters = append(r.pendingMonsters, elite)
+	if sender != nil && sender.equippedTauntID == "taunt_airdrop_caishen" {
+		r.broadcast(protocol.ServerEnvelope{
+			Type:         "emote_broadcast",
+			ServerTimeMs: time.Now().UnixMilli(),
+			MatchID:      r.matchID,
+			RoomID:       r.roomID,
+			EmoteEvent: &protocol.EmoteBroadcastView{
+				PlayerID: "taunt:" + sender.equippedTauntID,
+				Nickname: sender.nickname,
+				EmoteID:  fmt.Sprintf("恭喜发财！送对手一只【%s】，接好咯！", spec.Name),
+			},
+		})
+	}
 }
 
 func (r *BattleRoom) fireHostileOrb(m *monsterState, ang float64, speed float32, dmg int, sprite string) {

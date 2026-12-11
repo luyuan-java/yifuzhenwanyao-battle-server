@@ -545,3 +545,43 @@ func TestDoufaSnapshotIsolationWave8ScalingAndGuardFurnaceBossSkills(t *testing.
 		t.Fatalf("guard_furnace boss should still cast secondary multi-skill projectiles while marching on furnace, got proj=%d", len(rg.projectiles))
 	}
 }
+
+func TestPetSyncAndDoufaAirdropTauntZeroStatDiff(t *testing.T) {
+	rd := NewBattleRoom(protocol.CreateSessionRequest{
+		MatchID: "m_pet", RoomID: "r_pet", Mode: ModeDoufa, MaxPlayers: 4, ExpectedPlayerIDs: []string{"p0", "p1"},
+	}, "s", nil)
+	rd.Stop()
+	<-rd.stopped
+
+	// p0 未传灵宠默认青云小灵狐 + 装备斗法空投喜报旗；p1 携带醒狮年兽崽
+	rd.handleJoin(ticket.BattleClaims{
+		RoomID: rd.roomID, PlayerID: "p0", Nickname: "招财道长", HeroID: "hero_daotong",
+		EquippedTauntID: "taunt_airdrop_caishen",
+	}, nil)
+	rd.handleJoin(ticket.BattleClaims{
+		RoomID: rd.roomID, PlayerID: "p1", Nickname: "醒狮道友", HeroID: "hero_lingyi",
+		EquippedPetID: "pet_nian_lion_cub",
+	}, nil)
+
+	snap := rd.buildSnapshotForTeam(0)
+	if len(snap.Players) != 2 {
+		t.Fatalf("expected 2 players, got %d", len(snap.Players))
+	}
+	if snap.Players[0].EquippedPetID != "pet_fox_free" || snap.Players[0].EquippedTauntID != "taunt_airdrop_caishen" {
+		t.Fatalf("unexpected p0 pet/taunt sync: %+v", snap.Players[0])
+	}
+	if snap.Players[1].EquippedPetID != "pet_nian_lion_cub" || snap.Players[1].EquippedTauntID != "" {
+		t.Fatalf("unexpected p1 pet/taunt sync: %+v", snap.Players[1])
+	}
+
+	// 空投精英的数值在有无嘲讽旗时必须严格一致（0 数值红线）
+	rd.spawnCounter = 0
+	rd.sendEliteTo(1, rd.players["p0"])
+	eWithTaunt := rd.pendingMonsters[len(rd.pendingMonsters)-1]
+	rd.spawnCounter = 0
+	rd.sendEliteTo(0, rd.players["p1"])
+	eNoTaunt := rd.pendingMonsters[len(rd.pendingMonsters)-1]
+	if eWithTaunt.maxHp != eNoTaunt.maxHp || eWithTaunt.spec.TouchDmg != eNoTaunt.spec.TouchDmg {
+		t.Fatalf("airdrop taunt banner must never alter elite stats: with=%+v without=%+v", eWithTaunt, eNoTaunt)
+	}
+}

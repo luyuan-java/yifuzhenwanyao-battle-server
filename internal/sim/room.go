@@ -112,6 +112,8 @@ type playerState struct {
 	heroID              string
 	skinID              string
 	equippedVfxID       string
+	equippedPetID       string
+	equippedTauntID     string
 	x                   float32
 	y                   float32
 	velX                float32 // 平滑估算的玩家实际移速，供首领预判截路（自然带人脑跟随滞后）
@@ -582,6 +584,12 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 		}
 		p.sink = sink
 		p.connected = true
+		if claims.EquippedPetID != "" {
+			p.equippedPetID = claims.EquippedPetID
+		}
+		if claims.EquippedTauntID != "" {
+			p.equippedTauntID = claims.EquippedTauntID
+		}
 	} else {
 		if len(r.playerOrder) >= r.maxPlayers {
 			if sink != nil {
@@ -644,12 +652,18 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			dmgMult += float32(appliedForge) * 0.02
 			baseHp += appliedForge * 3
 		}
+		petID := claims.EquippedPetID
+		if petID == "" {
+			petID = "pet_fox_free"
+		}
 		p = &playerState{
 			playerID:         claims.PlayerID,
 			nickname:         claims.Nickname,
 			heroID:           spec.ActorID,
 			skinID:           claims.SkinID,
 			equippedVfxID:    claims.EquippedVfxID,
+			equippedPetID:    petID,
+			equippedTauntID:  claims.EquippedTauntID,
 			x:                sx,
 			y:                sy,
 			team:             team,
@@ -1604,6 +1618,8 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 			HeroID:           p.heroID,
 			SkinID:           p.skinID,
 			EquippedVfxID:    p.equippedVfxID,
+			EquippedPetID:    p.equippedPetID,
+			EquippedTauntID:  p.equippedTauntID,
 			X:                p.x,
 			Y:                p.y,
 			FacingLeft:       p.facingLeft,

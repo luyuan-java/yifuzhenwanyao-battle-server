@@ -139,6 +139,8 @@ type PlayerView struct {
 	HeroID           string              `json:"heroId"`
 	SkinID           string              `json:"skinId"`
 	EquippedVfxID    string              `json:"equippedVfxId"`
+	EquippedPetID    string              `json:"equippedPetId"`
+	EquippedTauntID  string              `json:"equippedTauntId"`
 	X                float32             `json:"x"`
 	Y                float32             `json:"y"`
 	FacingLeft       bool                `json:"facingLeft"`
