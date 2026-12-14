@@ -3,19 +3,33 @@ package protocol
 // 所有客户端可见 JSON 结构严格采用扁平字段 + 强类型数组，禁止输出动态 map[string]T，
 // 确保 Unity JsonUtility 在 PC / 移动 / WebGL / 小游戏 / 主机 IL2CPP 下 100% 原生反序列化。
 
+type PveTemplateConfig struct {
+	TemplateID       string  `json:"templateId"`
+	ShareCode        string  `json:"shareCode"`
+	Name             string  `json:"name"`
+	AIPersonality    string  `json:"aiPersonality"`    // "balanced" | "flank" | "kite" | "hunt_rescuer" | "feint"
+	MonsterHpMult    float32 `json:"monsterHpMult"`    // [0.6, 2.2]
+	MonsterSpeedMult float32 `json:"monsterSpeedMult"` // [0.7, 1.5]
+	SpawnRateMult    float32 `json:"spawnRateMult"`    // [0.6, 1.8]
+	FeintFreqMult    float32 `json:"feintFreqMult"`    // [0.0, 2.0]
+	EnableSlowBrain  bool    `json:"enableSlowBrain"`
+	EnableEasterEggs bool    `json:"enableEasterEggs"`
+}
+
 type CreateSessionRequest struct {
-	MatchID            string   `json:"matchId"`
-	RoomID             string   `json:"roomId"`
-	Mode               string   `json:"mode"` // "coop" | "solo" | "endless" | "duel_1v1" | "doufa" | "skill_clone" | "guard_furnace" | "polarity_doufa"
-	MaxPlayers         int      `json:"maxPlayers"`
-	Affixes            []string `json:"affixes"`
-	FormationID        string   `json:"formationId"`
-	WeeklyAffixID      string   `json:"weeklyAffixId"`
-	CloneWeaponID      string   `json:"cloneWeaponId"`
-	RoomThemeID        string   `json:"roomThemeId"`
-	SharedByPlayerID   string   `json:"sharedByPlayerId"`
-	PlatformCallback   string   `json:"platformCallbackUrl"`
-	ExpectedPlayerIDs  []string `json:"expectedPlayerIds"`
+	MatchID           string             `json:"matchId"`
+	RoomID            string             `json:"roomId"`
+	Mode              string             `json:"mode"` // "coop" | "solo" | "endless" | "duel_1v1" | "doufa" | "skill_clone" | "guard_furnace" | "polarity_doufa"
+	MaxPlayers        int                `json:"maxPlayers"`
+	Affixes           []string           `json:"affixes"`
+	FormationID       string             `json:"formationId"`
+	WeeklyAffixID     string             `json:"weeklyAffixId"`
+	CloneWeaponID     string             `json:"cloneWeaponId"`
+	RoomThemeID       string             `json:"roomThemeId"`
+	SharedByPlayerID  string             `json:"sharedByPlayerId"`
+	PlatformCallback  string             `json:"platformCallbackUrl"`
+	ExpectedPlayerIDs []string           `json:"expectedPlayerIds"`
+	PveConfig         *PveTemplateConfig `json:"pveConfig,omitempty"`
 }
 
 type CreateSessionResponse struct {
@@ -94,6 +108,11 @@ type BattleSnapshot struct {
 	Polarity         string  `json:"polarity"` // "" | "yang" | "yin"
 	PolarityLeftSec  float32 `json:"polarityLeftSec"`
 	UseFreePreset    bool    `json:"useFreePreset"`
+	// 玩家自定义 PVE 战术模板 & 异步慢脑宏观方针可见态
+	PveTemplateName  string  `json:"pveTemplateName"`
+	PveShareCode     string  `json:"pveShareCode"`
+	BossTacticLabel  string  `json:"bossTacticLabel"`
+	BossTacticSource string  `json:"bossTacticSource"`
 }
 
 // ZoneView 地面法阵/火场/灵露圈/Boss 红圈预警（WarnRemaining>0 表示预警中，尚未生效）。
@@ -179,6 +198,7 @@ type MonsterView struct {
 	Behavior   string  `json:"behavior"`
 	WindingUp  bool    `json:"windingUp"`
 	Elite      bool    `json:"elite"`
+	Vulnerable bool    `json:"vulnerable"` // 假动作/突进被骗空后 1.2s 破绽易伤态（受反击 +35% 暴击）
 }
 
 type ProjectileView struct {

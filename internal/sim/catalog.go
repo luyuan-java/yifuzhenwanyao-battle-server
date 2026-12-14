@@ -272,40 +272,40 @@ var HeroCatalog = map[string]HeroSpec{
 	"hero_daotong": {
 		ActorID:        "hero_daotong",
 		Name:           "青云道童",
-		BaseMaxHp:      120,
-		MoveSpeed:      4.6,
+		BaseMaxHp:      132,
+		MoveSpeed:      4.68,
 		StarterUpgrade: "weapon_sword",
 		StarterSprite:  "combat__weapon_sword",
 	},
 	"hero_lingyi": {
 		ActorID:        "hero_lingyi",
 		Name:           "清荷灵医",
-		BaseMaxHp:      135,
-		MoveSpeed:      4.3,
+		BaseMaxHp:      120,
+		MoveSpeed:      4.52,
 		StarterUpgrade: "weapon_gourd",
 		StarterSprite:  "abilities__icon_gourd",
 	},
 	"hero_leixiu": {
 		ActorID:        "hero_leixiu",
 		Name:           "玄霆道人",
-		BaseMaxHp:      110,
-		MoveSpeed:      4.5,
+		BaseMaxHp:      136,
+		MoveSpeed:      4.75,
 		StarterUpgrade: "weapon_thunder",
 		StarterSprite:  "abilities__icon_thunder",
 	},
 	"hero_huofu": {
 		ActorID:        "hero_huofu",
 		Name:           "赤焰符师",
-		BaseMaxHp:      118,
-		MoveSpeed:      4.55,
+		BaseMaxHp:      140,
+		MoveSpeed:      4.75,
 		StarterUpgrade: "weapon_molotov",
 		StarterSprite:  "abilities__ability_molotov",
 	},
 	"hero_jianxia": {
 		ActorID:        "hero_jianxia",
 		Name:           "玉衡剑侠",
-		BaseMaxHp:      125,
-		MoveSpeed:      4.75,
+		BaseMaxHp:      130,
+		MoveSpeed:      4.70,
 		StarterUpgrade: "weapon_shuriken",
 		StarterSprite:  "abilities__ability_shuriken",
 	},
@@ -321,23 +321,23 @@ var NormalMonsters = []MonsterSpec{
 }
 
 var MiniBossSpec = MonsterSpec{
-	ActorID: "orig_boss_minor", Name: "铜铃卫", IsBoss: true, BaseHp: 360, MoveSpeed: 1.75, TouchDmg: 22, XpValue: 120, CoinValue: 35,
+	ActorID: "orig_boss_minor", Name: "铜铃卫", IsBoss: true, BaseHp: 1150, MoveSpeed: 1.75, TouchDmg: 22, XpValue: 130, CoinValue: 40,
 }
 
 var BossGoldToadSpec = MonsterSpec{
-	ActorID: "boss_gold_toad", Name: "金甲招财蟾王", IsBoss: true, BaseHp: 420, MoveSpeed: 1.85, TouchDmg: 24, XpValue: 150, CoinValue: 55,
+	ActorID: "boss_gold_toad", Name: "金甲招财蟾王", IsBoss: true, BaseHp: 720, MoveSpeed: 1.85, TouchDmg: 24, XpValue: 150, CoinValue: 55,
 }
 
 var BossLanternSpiritSpec = MonsterSpec{
-	ActorID: "boss_lantern_spirit", Name: "红莲灯魅娘", IsBoss: true, BaseHp: 620, MoveSpeed: 1.9, TouchDmg: 26, XpValue: 200, CoinValue: 65,
+	ActorID: "boss_lantern_spirit", Name: "红莲灯魅娘", IsBoss: true, BaseHp: 1550, MoveSpeed: 1.9, TouchDmg: 26, XpValue: 200, CoinValue: 65,
 }
 
 var StageBossSpec = MonsterSpec{
-	ActorID: "orig_boss01", Name: "玄坛石尊", IsBoss: true, BaseHp: 900, MoveSpeed: 1.6, TouchDmg: 28, XpValue: 260, CoinValue: 80,
+	ActorID: "orig_boss01", Name: "玄坛石尊", IsBoss: true, BaseHp: 4600, MoveSpeed: 1.6, TouchDmg: 28, XpValue: 260, CoinValue: 80,
 }
 
 var BossThunderDrakeSpec = MonsterSpec{
-	ActorID: "boss_thunder_drake", Name: "九霄玄雷蛟", IsBoss: true, BaseHp: 980, MoveSpeed: 1.95, TouchDmg: 30, XpValue: 290, CoinValue: 90,
+	ActorID: "boss_thunder_drake", Name: "九霄玄雷蛟", IsBoss: true, BaseHp: 4800, MoveSpeed: 1.95, TouchDmg: 30, XpValue: 290, CoinValue: 90,
 }
 
 var AllBossSpecs = []MonsterSpec{

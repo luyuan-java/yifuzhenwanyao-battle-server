@@ -23,17 +23,33 @@ const (
 	OpPing         = 0x9
 	OpPong         = 0xA
 
-	wsMagicGUID     = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxFramePayload = 1 << 20 // 1 MiB 安全上限，防恶意大帧攻击
+	wsMagicGUID       = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxFramePayload   = 1 << 20 // 1 MiB 协议硬上限
+	defaultMsgLimit   = 16 << 10 // 16 KiB 默认客户端单消息体上限，防恶意大包
 )
 
 // Conn 封装一条符合 RFC 6455 的服务端 WebSocket 连接，兼容浏览器 / Unity WebGL / 微信小游戏 / 抖音小游戏 / C# ClientWebSocket。
 type Conn struct {
-	netConn net.Conn
-	rw      *bufio.ReadWriter
-	writeMu sync.Mutex
-	closed  bool
-	closeMu sync.Mutex
+	netConn         net.Conn
+	rw              *bufio.ReadWriter
+	writeMu         sync.Mutex
+	closed          bool
+	closeMu         sync.Mutex
+	maxMessageBytes int
+}
+
+// SetMaxMessageBytes 设置客户端单条文本消息字节上限（防恶意超大 JSON 负载攻击）。
+func (c *Conn) SetMaxMessageBytes(limit int) {
+	if limit > 0 && limit <= maxFramePayload {
+		c.maxMessageBytes = limit
+	}
+}
+
+func (c *Conn) messageLimit() int {
+	if c.maxMessageBytes > 0 {
+		return c.maxMessageBytes
+	}
+	return defaultMsgLimit
 }
 
 // Upgrade 将 HTTP 请求升级为标准 RFC 6455 WebSocket 连接。
@@ -105,7 +121,7 @@ func (c *Conn) ReadText() ([]byte, error) {
 			}
 		case OpContinuation:
 			assembled = append(assembled, payload...)
-			if len(assembled) > maxFramePayload {
+			if len(assembled) > c.messageLimit() {
 				return nil, errors.New("assembled websocket message too large")
 			}
 			if fin {
@@ -142,8 +158,8 @@ func (c *Conn) readFrame() (bool, byte, []byte, error) {
 		length = binary.BigEndian.Uint64(ext[:])
 	}
 
-	if length > maxFramePayload {
-		return false, 0, nil, fmt.Errorf("websocket frame too large: %d", length)
+	if length > uint64(c.messageLimit()) {
+		return false, 0, nil, fmt.Errorf("websocket frame too large: %d (limit=%d)", length, c.messageLimit())
 	}
 
 	var maskKey [4]byte

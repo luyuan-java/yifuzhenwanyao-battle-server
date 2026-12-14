@@ -2,6 +2,7 @@ package sim
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/tactics"
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/ticket"
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/ws"
 )
@@ -197,9 +199,11 @@ type monsterState struct {
 	dashVx     float32
 	dashVy     float32
 	pattern    int
-	elite      bool
-	regenAccum float32
-	bossAI     bossAIState
+	elite          bool
+	regenAccum     float32
+	flankOffsetRad float64 // 个体偏转角：近战小妖按弧线包抄而非直线堆叠
+	vulnerableSec  float32 // 假动作/突进被骗空后的 1.2s 破绽易伤窗（受反击 +35% 暴击）
+	bossAI         bossAIState
 }
 
 // zoneState 地面法阵：先预警 warnSec，再生效；pulseSec>0 为持续脉冲，否则单次爆发。
@@ -278,9 +282,11 @@ type BattleRoom struct {
 	expectedTeam     map[string]int
 	expectedTotal    int
 
-	cmdCh    chan roomCommand
-	stopOnce sync.Once
-	stopped  chan struct{}
+	cmdCh       chan roomCommand
+	slowBrainCh chan tactics.MacroDirective
+	slowBrain   *tactics.SlowBrain
+	stopOnce    sync.Once
+	stopped     chan struct{}
 
 	// 以下字段严格仅由 run() goroutine 独占访问，零锁竞争
 	tick             int64
@@ -307,10 +313,22 @@ type BattleRoom struct {
 	nextShrineAtSec  float32
 	shrineCount      int
 	bossSpawnedWaves map[int]bool
-	rewardMult       float32
-	playerSpeedMult  float32
-	monsterHpMult    float32
-	earlyBoss        bool
+	rewardMult          float32
+	playerSpeedMult     float32
+	monsterHpMult       float32
+	monsterSpeedMult    float32
+	spawnRateMult       float32
+	feintFreqMult       float32
+	aiPersonality       string
+	enableSlowBrain     bool
+	enableEasterEggs    bool
+	pveTemplateName     string
+	pveShareCode        string
+	activeMacro         *tactics.MacroDirective
+	slowBrainPending    bool
+	slowBrainNextAtSec  float32
+	slowBrainIntercepts int
+	earlyBoss           bool
 	formation        FormationSpec
 	weeklyAffix      WeeklyWuxingSpec
 	cloneWeaponID    string
@@ -332,6 +350,47 @@ type BattleRoom struct {
 }
 
 func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSettled func(roomID string)) *BattleRoom {
+	return NewBattleRoomWithSlowBrain(req, sharedSecret, nil, onSettled)
+}
+
+func sanitizePveTemplateConfig(cfg *protocol.PveTemplateConfig) protocol.PveTemplateConfig {
+	out := protocol.PveTemplateConfig{
+		AIPersonality:    "balanced",
+		MonsterHpMult:    1.0,
+		MonsterSpeedMult: 1.0,
+		SpawnRateMult:    1.0,
+		FeintFreqMult:    1.0,
+		EnableSlowBrain:  true,
+		EnableEasterEggs: true,
+	}
+	if cfg == nil {
+		return out
+	}
+	out.TemplateID = cfg.TemplateID
+	out.ShareCode = cfg.ShareCode
+	out.Name = cfg.Name
+	switch cfg.AIPersonality {
+	case "flank", "kite", "hunt_rescuer", "feint", "balanced":
+		out.AIPersonality = cfg.AIPersonality
+	}
+	if cfg.MonsterHpMult > 0 {
+		out.MonsterHpMult = clampFloat(cfg.MonsterHpMult, 0.6, 2.2)
+	}
+	if cfg.MonsterSpeedMult > 0 {
+		out.MonsterSpeedMult = clampFloat(cfg.MonsterSpeedMult, 0.7, 1.5)
+	}
+	if cfg.SpawnRateMult > 0 {
+		out.SpawnRateMult = clampFloat(cfg.SpawnRateMult, 0.6, 1.8)
+	}
+	if cfg.FeintFreqMult >= 0 {
+		out.FeintFreqMult = clampFloat(cfg.FeintFreqMult, 0.0, 2.0)
+	}
+	out.EnableSlowBrain = cfg.EnableSlowBrain
+	out.EnableEasterEggs = cfg.EnableEasterEggs
+	return out
+}
+
+func NewBattleRoomWithSlowBrain(req protocol.CreateSessionRequest, sharedSecret string, slowBrain *tactics.SlowBrain, onSettled func(roomID string)) *BattleRoom {
 	mode := req.Mode
 	if mode == "" {
 		mode = ModeCoop
@@ -390,30 +449,59 @@ func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSet
 		onSettled:        onSettled,
 		expectedTeam:     expTeam,
 		expectedTotal:    len(expTeam),
-		cmdCh:            make(chan roomCommand, 256),
-		stopped:          make(chan struct{}),
-		wave:             wave,
-		phase:            phase,
-		timeLimitSec:     timeLimit,
-		winnerTeam:       -1,
-		teamLevel:        [2]int{1, 1},
-		nextLevelXp:      [2]int{60, 60},
-		nextEntityID:     1000,
-		nextShrineAtSec:  18.0,
-		bossSpawnedWaves: make(map[int]bool),
-		rewardMult:       1.0,
-		playerSpeedMult:  1.0,
-		monsterHpMult:    1.0,
-		formation:        formation,
-		weeklyAffix:      weekly,
-		cloneWeaponID:    cloneWeapon,
-		furnaceHp:        furnaceHp,
-		furnaceMaxHp:     furnaceMaxHp,
-		polarity:         polarity,
-		useFreePreset:    IsFairPresetMode(mode),
+		cmdCh:               make(chan roomCommand, 256),
+		slowBrainCh:         make(chan tactics.MacroDirective, 4),
+		slowBrain:           slowBrain,
+		stopped:             make(chan struct{}),
+		wave:                wave,
+		phase:               phase,
+		timeLimitSec:        timeLimit,
+		winnerTeam:          -1,
+		teamLevel:           [2]int{1, 1},
+		nextLevelXp:         [2]int{60, 60},
+		nextEntityID:        1000,
+		nextShrineAtSec:     18.0,
+		bossSpawnedWaves:    make(map[int]bool),
+		rewardMult:          1.0,
+		playerSpeedMult:     1.0,
+		monsterHpMult:       1.0,
+		monsterSpeedMult:    1.0,
+		spawnRateMult:       1.0,
+		feintFreqMult:       1.0,
+		aiPersonality:       "balanced",
+		enableSlowBrain:     !IsPvpMode(mode),
+		enableEasterEggs:    true,
+		slowBrainNextAtSec:  12.0,
+		formation:           formation,
+		weeklyAffix:         weekly,
+		cloneWeaponID:       cloneWeapon,
+		furnaceHp:           furnaceHp,
+		furnaceMaxHp:        furnaceMaxHp,
+		polarity:            polarity,
+		useFreePreset:       IsFairPresetMode(mode),
 		players:             make(map[string]*playerState),
 		rngState:            uint64(now.UnixNano()) | 1,
 		abandonedTimeoutSec: defaultAbandonedEmpty,
+	}
+	if req.PveConfig != nil && !IsPvpMode(mode) {
+		pve := sanitizePveTemplateConfig(req.PveConfig)
+		r.pveTemplateName = pve.Name
+		r.pveShareCode = pve.ShareCode
+		r.aiPersonality = pve.AIPersonality
+		r.monsterHpMult *= pve.MonsterHpMult
+		r.monsterSpeedMult = pve.MonsterSpeedMult
+		r.spawnRateMult = pve.SpawnRateMult
+		r.feintFreqMult = pve.FeintFreqMult
+		r.enableSlowBrain = pve.EnableSlowBrain
+		r.enableEasterEggs = pve.EnableEasterEggs
+		// 防刷收益硬守门：自定义模板下调血量或刷怪率时等比缩减收益，且封顶 <= 1.0 绝不允许刷出超高收益图
+		difficultyFactor := pve.MonsterHpMult * pve.SpawnRateMult
+		if difficultyFactor < 1.0 {
+			r.rewardMult *= clampFloat(difficultyFactor, 0.5, 1.0)
+		}
+		if r.rewardMult > 1.0 {
+			r.rewardMult = 1.0
+		}
 	}
 	if !IsPvpMode(mode) && weekly.ID == "wuxing_huo" {
 		r.earlyBoss = true
@@ -444,27 +532,52 @@ func (r *BattleRoom) nextRandFloat() float32 {
 
 // AttachClient 将通过票据鉴权的 WebSocket 连接挂入房间 Actor，并启动该连接的只读循环。
 func (r *BattleRoom) AttachClient(claims ticket.BattleClaims, conn *ws.Conn) {
+	r.AttachClientWithCleanup(claims, conn, nil)
+}
+
+// AttachClientWithCleanup 挂入连接并在断开时执行外部资源释放回调（如单 IP 并发连接计数回收）。
+func (r *BattleRoom) AttachClientWithCleanup(claims ticket.BattleClaims, conn *ws.Conn, onClose func()) {
 	sink := newClientSink(claims.PlayerID, conn)
 	select {
 	case r.cmdCh <- roomCommand{kind: cmdJoin, playerID: claims.PlayerID, claims: claims, sink: sink}:
 	case <-r.stopped:
 		sink.Close()
+		if onClose != nil {
+			onClose()
+		}
 		return
 	}
 
 	go func() {
 		defer func() {
 			sink.Close()
+			if onClose != nil {
+				onClose()
+			}
 			select {
 			case r.cmdCh <- roomCommand{kind: cmdDisconnect, playerID: claims.PlayerID, sink: sink}:
 			case <-r.stopped:
 			}
 		}()
+		// 单连接消息限频令牌桶（60 msg/s, burst 120），防恶意客户端高频洪泛阻塞房间 Actor
+		tokens := 120.0
+		lastRefill := time.Now()
 		for {
 			raw, err := conn.ReadText()
 			if err != nil {
 				return
 			}
+			now := time.Now()
+			tokens += now.Sub(lastRefill).Seconds() * 60.0
+			if tokens > 120.0 {
+				tokens = 120.0
+			}
+			lastRefill = now
+			if tokens < 1.0 {
+				continue
+			}
+			tokens -= 1.0
+
 			var msg protocol.ClientMessage
 			if err := json.Unmarshal(raw, &msg); err != nil {
 				continue
@@ -511,6 +624,8 @@ func (r *BattleRoom) run() {
 				return
 			}
 			r.handleCommand(cmd)
+		case dir := <-r.slowBrainCh:
+			r.handleSlowBrainReply(dir)
 		case <-ticker.C:
 			if r.stepTickLocked() {
 				return
@@ -1663,6 +1778,7 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 			Behavior:   m.spec.Behavior,
 			WindingUp:  m.windup > 0,
 			Elite:      m.elite,
+			Vulnerable: m.vulnerableSec > 0,
 		})
 	}
 	projectiles := make([]protocol.ProjectileView, 0, len(r.projectiles))
@@ -1763,6 +1879,137 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 		Polarity:             r.polarity,
 		PolarityLeftSec:      float32(math.Max(0, float64(25.0-r.polarityAccum))),
 		UseFreePreset:        r.useFreePreset,
+		PveTemplateName:      r.pveTemplateName,
+		PveShareCode:         r.pveShareCode,
+		BossTacticLabel:      r.currentBossTacticLabel(),
+		BossTacticSource:     r.currentBossTacticSource(),
+	}
+}
+
+func (r *BattleRoom) currentBossTacticLabel() string {
+	if r.activeMacro == nil || time.Now().After(r.activeMacro.ExpiresAt) {
+		return ""
+	}
+	return tactics.DirectiveLabelCN(r.activeMacro.Directive)
+}
+
+func (r *BattleRoom) currentBossTacticSource() string {
+	if r.activeMacro == nil || time.Now().After(r.activeMacro.ExpiresAt) {
+		return ""
+	}
+	return r.activeMacro.Source
+}
+
+func (r *BattleRoom) captureBattleBrief(boss *monsterState) tactics.BattleBrief {
+	brief := tactics.BattleBrief{
+		Wave:              r.wave,
+		ElapsedSec:        r.elapsedSec,
+		Personality:       r.aiPersonality,
+		LowestHpRatio:     1.0,
+		EasterEggsEnabled: r.enableEasterEggs,
+		Players:           make([]tactics.PlayerBrief, 0, len(r.playerOrder)),
+	}
+	if boss != nil {
+		brief.BossActorID = boss.spec.ActorID
+		brief.BossName = boss.spec.Name
+		brief.BossHpRatio = float32(boss.hp) / float32(maxInt(1, boss.maxHp))
+	}
+	var downed []*playerState
+	for _, pid := range r.playerOrder {
+		p := r.players[pid]
+		if p.downed && !p.extracted && p.reviveProgress > 0.05 {
+			downed = append(downed, p)
+			brief.ActiveRevive = true
+		}
+	}
+	for _, pid := range r.playerOrder {
+		p := r.players[pid]
+		ratio := float32(p.hp) / float32(maxInt(1, p.maxHp))
+		reviving := false
+		if !p.downed {
+			brief.AlivePlayerCount++
+			if brief.LowestHpPlayerID == "" || ratio < brief.LowestHpRatio {
+				brief.LowestHpPlayerID = p.playerID
+				brief.LowestHpRatio = ratio
+			}
+			for _, dn := range downed {
+				if dist2D(p.x, p.y, dn.x, dn.y) <= reviveRadius+0.7 {
+					reviving = true
+					break
+				}
+			}
+		}
+		brief.Players = append(brief.Players, tactics.PlayerBrief{
+			PlayerID:  p.playerID,
+			Nickname:  p.nickname,
+			HpRatio:   ratio,
+			Downed:    p.downed,
+			Reviving:  reviving,
+			JustUlted: p.ultimateCooldownSec > 5.0,
+		})
+	}
+	return brief
+}
+
+func (r *BattleRoom) maybeDispatchSlowBrain(boss *monsterState) {
+	if !r.enableSlowBrain || r.slowBrainPending || boss == nil || r.settled || IsPvpMode(r.mode) {
+		return
+	}
+	if r.elapsedSec < r.slowBrainNextAtSec {
+		return
+	}
+	r.slowBrainPending = true
+	r.slowBrainNextAtSec = r.elapsedSec + 16.0
+	brief := r.captureBattleBrief(boss)
+	sb := r.slowBrain
+	ch := r.slowBrainCh
+	stopped := r.stopped
+	go func() {
+		var dir tactics.MacroDirective
+		if sb != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			dir = sb.Decide(ctx, brief)
+			cancel()
+		} else {
+			dir = tactics.HeuristicDirective(brief, time.Now(), 15, 18)
+		}
+		select {
+		case ch <- dir:
+		case <-stopped:
+		default:
+		}
+	}()
+}
+
+func (r *BattleRoom) handleSlowBrainReply(dir tactics.MacroDirective) {
+	r.slowBrainPending = false
+	if r.settled {
+		return
+	}
+	var liveBoss *monsterState
+	for _, m := range r.monsters {
+		if m.hp > 0 && m.spec.IsBoss {
+			liveBoss = m
+			break
+		}
+	}
+	if liveBoss == nil {
+		return
+	}
+	live := r.captureBattleBrief(liveBoss)
+	maxLatency := 4500 * time.Millisecond
+	if r.slowBrain != nil {
+		maxLatency = r.slowBrain.MaxStaleLatency()
+	}
+	sanitized, ok, _ := tactics.ValidateDirectiveAgainstLive(dir, live, time.Now(), maxLatency)
+	if !ok {
+		r.slowBrainIntercepts++
+		return
+	}
+	r.activeMacro = &sanitized
+	r.slowBrainNextAtSec = r.elapsedSec + sanitized.TTLSec
+	if sanitized.Callout != "" {
+		r.emitBossCallout(liveBoss, sanitized.Callout)
 	}
 }
 

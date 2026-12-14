@@ -18,6 +18,8 @@ type Server struct {
 	manager      *sim.RoomManager
 	sharedSecret string
 	corsOrigin   string
+	limiter      *GuardLimiter
+	maxWSMsgSize int
 }
 
 func NewServer(manager *sim.RoomManager, sharedSecret string, corsOrigin string) *Server {
@@ -28,7 +30,13 @@ func NewServer(manager *sim.RoomManager, sharedSecret string, corsOrigin string)
 		manager:      manager,
 		sharedSecret: sharedSecret,
 		corsOrigin:   corsOrigin,
+		limiter:      NewGuardLimiterFromEnv(),
+		maxWSMsgSize: envInt("YIFU_WS_MAX_MSG_BYTES", 16<<10),
 	}
+}
+
+func (s *Server) SetGuardLimiter(limiter *GuardLimiter) {
+	s.limiter = limiter
 }
 
 func (s *Server) Handler() http.Handler {
@@ -37,7 +45,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/internal/v1/sessions/create", s.handleCreateSession)
 	mux.HandleFunc("/api/v1/sessions/", s.handleSessionStatus)
 	mux.HandleFunc("/ws/battle", s.handleBattleWS)
-	return s.withCORS(mux)
+	return s.withCORS(s.withRateLimit(mux))
+}
+
+func (s *Server) withRateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions || r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.limiter != nil && !s.limiter.Allow("ip:"+clientIP(r), time.Now()) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withCORS 为 WebGL / 微信小游戏 / 抖音小游戏 / Poki / Discord 等浏览器宿主放行跨域预检。
@@ -124,14 +147,35 @@ func (s *Server) handleBattleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := clientIP(r)
+	if s.limiter != nil {
+		if !s.limiter.Allow("acct:"+claims.PlayerID, time.Now()) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "account rate limit exceeded")
+			return
+		}
+		if !s.limiter.AcquireWS(ip) {
+			writeError(w, http.StatusTooManyRequests, "too many concurrent websocket connections from ip")
+			return
+		}
+	}
+
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
+		if s.limiter != nil {
+			s.limiter.ReleaseWS(ip)
+		}
 		log.Printf("websocket upgrade failed player=%s err=%v", claims.PlayerID, err)
 		return
 	}
+	conn.SetMaxMessageBytes(s.maxWSMsgSize)
 	room := s.manager.GetOrCreateFromTicket(claims)
-	log.Printf("player joined battle ws room=%s player=%s hero=%s reconnect=%v", claims.RoomID, claims.PlayerID, claims.HeroID, claims.IsReconnect)
-	room.AttachClient(claims, conn)
+	log.Printf("{\"audit\":\"battle_ws_join\",\"roomId\":%q,\"playerId\":%q,\"heroId\":%q,\"ip\":%q,\"reconnect\":%v}", claims.RoomID, claims.PlayerID, claims.HeroID, ip, claims.IsReconnect)
+	room.AttachClientWithCleanup(claims, conn, func() {
+		if s.limiter != nil {
+			s.limiter.ReleaseWS(ip)
+		}
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

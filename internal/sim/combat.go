@@ -29,6 +29,25 @@ func applyProjectileVfxSkin(baseSprite, vfxSkinID string) string {
 	}
 }
 
+// damageMonster 统一结算妖魔受击：若处于假动作/突进骗空后的 1.2s 破绽易伤窗，承受 +35% 暴击反打伤害。
+func (r *BattleRoom) damageMonster(m *monsterState, dmg int, ownerID string) int {
+	if m == nil || m.hp <= 0 || dmg <= 0 {
+		return 0
+	}
+	finalDmg := dmg
+	if m.vulnerableSec > 0 {
+		finalDmg = int(math.Round(float64(dmg) * 1.35))
+		if finalDmg <= dmg {
+			finalDmg = dmg + 1
+		}
+	}
+	m.hp -= finalDmg
+	if m.hp <= 0 {
+		r.onMonsterKilled(m, ownerID)
+	}
+	return finalDmg
+}
+
 // damagePlayer 统一结算玩家受伤（妖魔碰撞/妖弹/Boss 红圈/演武敌方符法），含阵法减伤、道心叠层减伤（守 60% 上限）与太极替身符免死。
 func (r *BattleRoom) damagePlayer(target *playerState, dmg int, attacker *playerState) {
 	if target == nil || target.downed || r.settled || dmg <= 0 {
@@ -112,13 +131,15 @@ func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 			team:      p.team,
 		})
 	}
-	p.hp = minInt(p.maxHp, p.hp+14)
 	if p.heroID == "hero_lingyi" {
+		p.hp = minInt(p.maxHp, p.hp+12)
 		for _, ally := range r.players {
 			if !ally.downed && ally.playerID != p.playerID && ally.team == p.team {
 				ally.hp = minInt(ally.maxHp, ally.hp+18)
 			}
 		}
+	} else {
+		p.hp = minInt(p.maxHp, p.hp+18)
 	}
 }
 
@@ -197,6 +218,15 @@ func (r *BattleRoom) spawnZone(kind string, p *playerState, team int, hostile bo
 	if warn <= 0 && pulse <= 0 {
 		r.applyZone(z)
 	}
+}
+
+func (r *BattleRoom) hasActiveZone(ownerID, kind string) bool {
+	for _, z := range r.zones {
+		if z.ownerID == ownerID && z.kind == kind && z.ttlSec > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *BattleRoom) hasOrbiters(ownerID string) bool {
@@ -279,22 +309,22 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 			for i := 0; i < strikes; i++ {
 				jx := (r.nextRandFloat() - 0.5) * 3 * float32(minInt(i, 1))
 				jy := (r.nextRandFloat() - 0.5) * 3 * float32(minInt(i, 1))
-				r.spawnZone("thunder", p, p.team, false, tx+jx, ty+jy, 1.5*aoe, 0.35, 0.3, 0, dmg*13/10, 0)
+				r.spawnZone("thunder", p, p.team, false, tx+jx, ty+jy, 1.5*aoe, 0.35, 0.3, 0, dmg*150/100, 0)
 			}
 		case "weapon_molotov": // 落地持续灼烧火场
 			if p.volley%2 != 0 {
 				continue
 			}
-			r.spawnZone("fire", p, p.team, false, tx, ty, 1.7*aoe, 0, 3.0, 0.5, maxInt(1, dmg*35/100), 0)
-		case "weapon_gourd": // 回春灵露圈：圈内队友回血 + 伤怪
-			if p.volley%3 != 0 {
+			r.spawnZone("fire", p, p.team, false, tx, ty, 1.8*aoe, 0, 3.0, 0.5, maxInt(1, dmg*58/100), 0)
+		case "weapon_gourd": // 回春灵露圈：同角色同时仅保留 1 圈（杜绝多圈叠加无限站桩回血退化策略），每秒脉冲兼顾辅助与伤怪
+			if p.volley%3 != 0 || r.hasActiveZone(p.playerID, "heal") {
 				continue
 			}
-			heal := 3 + lvl
+			heal := maxInt(1, 1+lvl/2)
 			if evolved {
 				heal *= 2
 			}
-			r.spawnZone("heal", p, p.team, false, p.x, p.y, 2.6*aoe, 0, 3.0, 0.5, maxInt(1, dmg*2/5), heal)
+			r.spawnZone("heal", p, p.team, false, p.x, p.y, 2.6*aoe, 0, 3.0, 1.0, maxInt(1, dmg*58/100), heal)
 		case "weapon_book": // 八卦镇妖阵：脚下周期脉冲压制
 			if p.volley%3 != 1 {
 				continue
@@ -381,10 +411,7 @@ func (r *BattleRoom) stepProjectiles() {
 				if dist2D(proj.x, proj.y, m.x, m.y) > hitDist {
 					continue
 				}
-				m.hp -= proj.damage
-				if m.hp <= 0 {
-					r.onMonsterKilled(m, proj.ownerID)
-				}
+				r.damageMonster(m, proj.damage, proj.ownerID)
 				if !proj.orbit && proj.pierce <= 0 {
 					consumed = true
 					break
@@ -472,10 +499,7 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 	if z.damage > 0 {
 		for _, m := range r.monsters {
 			if m.hp > 0 && (!IsDoufaMode(r.mode) || m.team == z.team) && dist2D(z.x, z.y, m.x, m.y) <= z.radius {
-				m.hp -= z.damage
-				if m.hp <= 0 {
-					r.onMonsterKilled(m, z.ownerID)
-				}
+				r.damageMonster(m, z.damage, z.ownerID)
 			}
 		}
 	}

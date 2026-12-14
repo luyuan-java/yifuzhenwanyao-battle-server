@@ -2,10 +2,12 @@ package sim
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/tactics"
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/ticket"
 )
 
@@ -14,13 +16,25 @@ type RoomManager struct {
 	mu           sync.RWMutex
 	rooms        map[string]*BattleRoom
 	sharedSecret string
+	slowBrain    *tactics.SlowBrain
 }
 
 func NewRoomManager(sharedSecret string) *RoomManager {
+	cfgPath := os.Getenv("YIFU_FREE_LLM_CONFIG")
+	if cfgPath == "" {
+		cfgPath = "config/free_llm_providers.json"
+	}
 	return &RoomManager{
 		rooms:        make(map[string]*BattleRoom),
 		sharedSecret: sharedSecret,
+		slowBrain:    tactics.NewSlowBrain(cfgPath),
 	}
+}
+
+func (m *RoomManager) SetSlowBrain(sb *tactics.SlowBrain) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.slowBrain = sb
 }
 
 func (m *RoomManager) CreateSession(req protocol.CreateSessionRequest) (*BattleRoom, protocol.CreateSessionResponse) {
@@ -49,7 +63,7 @@ func (m *RoomManager) CreateSession(req protocol.CreateSessionRequest) (*BattleR
 		}
 	}
 
-	room := NewBattleRoom(req, m.sharedSecret, func(roomID string) {
+	room := NewBattleRoomWithSlowBrain(req, m.sharedSecret, m.slowBrain, func(roomID string) {
 		// 结算完成后延迟清理，留出查询与断线回看窗口
 		time.AfterFunc(2*time.Minute, func() {
 			m.mu.Lock()

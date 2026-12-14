@@ -60,6 +60,9 @@ func (r *BattleRoom) stepSpawning() {
 	maxMonsters := minInt(capMonsters, 16+len(r.players)*6+r.wave*2)
 	r.spawnAccumSec += tickDeltaSec
 	interval := float32(math.Max(0.42, 1.35-float64(r.wave)*0.08))
+	if r.spawnRateMult > 0 {
+		interval = float32(math.Max(0.28, float64(interval)/float64(r.spawnRateMult)))
+	}
 	if IsDoufaMode(r.mode) {
 		interval *= 0.5 // 两队各自一半刷新
 	}
@@ -110,15 +113,21 @@ func (r *BattleRoom) newMonster(spec MonsterSpec, scale, x, y float32, team int)
 	}
 	cx, cy := r.clampToTeamArena(team, x, y)
 	r.nextEntityID++
+	flankSign := 1.0
+	if r.nextRandFloat() < 0.5 {
+		flankSign = -1.0
+	}
+	flankOff := flankSign * (0.35 + float64(r.nextRandFloat())*0.33) // 近战个体弧线偏转角 (~20°..39°)
 	m := &monsterState{
-		entityID: r.nextEntityID,
-		spec:     spec,
-		team:     team,
-		x:        cx,
-		y:        cy,
-		hp:       hp,
-		maxHp:    hp,
-		actionCd: 1.5 + r.nextRandFloat()*1.5,
+		entityID:       r.nextEntityID,
+		spec:           spec,
+		team:           team,
+		x:              cx,
+		y:              cy,
+		hp:             hp,
+		maxHp:          hp,
+		actionCd:       1.5 + r.nextRandFloat()*1.5,
+		flankOffsetRad: flankOff,
 	}
 	if spec.IsBoss {
 		r.initBossAI(m)
@@ -325,6 +334,12 @@ func (r *BattleRoom) stepMonsters() {
 		if m.touchCd > 0 {
 			m.touchCd -= tickDeltaSec
 		}
+		if m.vulnerableSec > 0 {
+			m.vulnerableSec -= tickDeltaSec
+			if m.vulnerableSec < 0 {
+				m.vulnerableSec = 0
+			}
+		}
 		if m.spec.IsBoss && r.weeklyAffix.ID == "wuxing_mu" && !IsPvpMode(r.mode) {
 			m.regenAccum += tickDeltaSec
 			if m.regenAccum >= 12.0 {
@@ -356,7 +371,13 @@ func (r *BattleRoom) stepMonsters() {
 			}
 			if m.actionCd <= 0 && d < 11 {
 				m.actionCd = 2.6
-				r.fireHostileOrb(m, ang, 4.2, m.spec.TouchDmg, "preserved-ui__icon_talisman")
+				// 远程提前量瞄准并保留 ±7° 人类手感抖动
+				aimAng := ang
+				if target != nil {
+					px, py := r.predictBossAim(m, target, 0.35, 0.25)
+					aimAng = math.Atan2(float64(py-m.y), float64(px-m.x))
+				}
+				r.fireHostileOrb(m, aimAng, 4.2, m.spec.TouchDmg, "preserved-ui__icon_talisman")
 			}
 		case m.spec.Behavior == "dasher":
 			switch {
@@ -390,9 +411,22 @@ func (r *BattleRoom) stepMonsters() {
 			}
 		}
 		if move != 0 && d > 0.05 {
-			step := m.spec.MoveSpeed * move * tickDeltaSec
-			m.x += (dx / d) * step
-			m.y += (dy / d) * step
+			spdMult := r.monsterSpeedMult
+			if spdMult <= 0 {
+				spdMult = 1.0
+			}
+			step := m.spec.MoveSpeed * spdMult * move * tickDeltaSec
+			moveAng := ang
+			// 近战普通小妖在中距保持个体弧线偏转包抄，近身 (<2.2m) 再收拢合围
+			if !m.spec.IsBoss && m.spec.Behavior == "" && move > 0 && d > 2.2 && d < 12.0 && !targetIsFurnace {
+				flankScale := clampFloat((d-2.2)/4.5, 0.2, 1.0)
+				if r.aiPersonality == "flank" {
+					flankScale *= 1.25
+				}
+				moveAng += m.flankOffsetRad * float64(flankScale)
+			}
+			m.x += float32(math.Cos(moveAng)) * step
+			m.y += float32(math.Sin(moveAng)) * step
 		}
 		m.x, m.y = r.clampToTeamArena(m.team, m.x, m.y)
 		if math.Abs(float64(faceDx)) > 0.01 {
@@ -407,12 +441,12 @@ func (r *BattleRoom) stepMonsters() {
 			r.furnaceHp = maxInt(0, r.furnaceHp-m.spec.TouchDmg)
 		} else if !targetIsFurnace && contactTarget != nil && contactD <= contactDist && m.touchCd <= 0 {
 			m.touchCd = 0.75
+			if m.spec.IsBoss && m.dashSec > 0 {
+				m.bossAI.dashLandedHit = true
+			}
 			r.damagePlayer(contactTarget, m.spec.TouchDmg, nil)
 			if contactTarget.thorns > 0 {
-				m.hp -= contactTarget.thorns
-				if m.hp <= 0 {
-					r.onMonsterKilled(m, contactTarget.playerID)
-				}
+				r.damageMonster(m, contactTarget.thorns, contactTarget.playerID)
 			}
 		}
 		kept = append(kept, m)

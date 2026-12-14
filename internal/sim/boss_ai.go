@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/tactics"
 )
 
 // bossAIState 轻量类玩家首领状态（零堆分配、随 monsterState 存活）：
@@ -38,6 +39,8 @@ type bossAIState struct {
 	baitCoinY      float32
 	baitCoinSec    float32
 	lastSkill      int
+	dashLandedHit  bool // 假动作/突进是否命中玩家；若扑空则进入 1.2s 破绽易伤窗 (+35% 暴击反打)
+	feintDashCd    float32
 }
 
 // bossProfile 为 5 大首领赋予不同“玩家打法性格”。
@@ -137,7 +140,7 @@ func playerVelocity(p *playerState) (float32, float32) {
 	return 0, 0
 }
 
-// predictBossAim 按目标平滑移动趋势做提前量预判，但保留上限与人类误差，避免“自瞄锁头感”。
+// predictBossAim 按目标平滑移动趋势做提前量预判，并强制叠加 ±7° 人类手感角抖动与半径误差，避免“机器人锁头感”。
 func (r *BattleRoom) predictBossAim(m *monsterState, target *playerState, leadSec, errRadius float32) (float32, float32) {
 	if target == nil {
 		return m.x, m.y
@@ -150,9 +153,19 @@ func (r *BattleRoom) predictBossAim(m *monsterState, target *playerState, leadSe
 		lx = lx / lMag * maxLeadDist
 		ly = ly / lMag * maxLeadDist
 	}
-	jx := (r.nextRandFloat() - 0.5) * 2.0 * errRadius
-	jy := (r.nextRandFloat() - 0.5) * 2.0 * errRadius
-	return r.clampToTeamArena(m.team, target.x+lx+jx, target.y+ly+jy)
+	rawX, rawY := target.x+lx, target.y+ly
+	// ±7° 人类提前量角抖动（约 ±0.122 rad）
+	const humanJitterMaxRad = 7.0 * math.Pi / 180.0
+	dx, dy := rawX-m.x, rawY-m.y
+	dist := float32(math.Hypot(float64(dx), float64(dy)))
+	if dist > 0.1 {
+		ang := math.Atan2(float64(dy), float64(dx)) + float64(r.nextRandFloat()*2.0-1.0)*humanJitterMaxRad
+		rawX = m.x + float32(math.Cos(ang))*dist
+		rawY = m.y + float32(math.Sin(ang))*dist
+	}
+	jx := (r.nextRandFloat() - 0.5) * 2.0 * errRadius * 0.5
+	jy := (r.nextRandFloat() - 0.5) * 2.0 * errRadius * 0.5
+	return r.clampToTeamArena(m.team, rawX+jx, rawY+jy)
 }
 
 func (r *BattleRoom) emitBossCallout(m *monsterState, line string) {
@@ -273,9 +286,24 @@ func (r *BattleRoom) evaluateBossSituation(m *monsterState, prof bossProfile) bo
 			score += 0.85
 		}
 
-		// 7. 目标黏性（避免像机器一样每半秒左右横跳换仇恨）
+		// 7. 目标黏性（~1~2.2s 选靶惯性，避免像机器一样每帧左右横跳换仇恨）
 		if m.bossAI.focusPlayerID == p.playerID && m.bossAI.focusLockSec > 0 {
 			score += 1.25
+		}
+		// 8. 玩家自定义 AI 性格与异步慢脑宏观指令协同加权
+		if r.aiPersonality == "hunt_rescuer" && reviving {
+			score += 2.6
+		}
+		if r.activeMacro != nil && !time.Now().After(r.activeMacro.ExpiresAt) {
+			if r.activeMacro.FocusPlayerID == p.playerID {
+				score += 2.2
+			}
+			if r.activeMacro.Directive == tactics.DirectiveHuntRescuer && reviving {
+				score += 3.0
+			}
+			if r.activeMacro.Directive == tactics.DirectiveAllInBurst && lowHp {
+				score += 2.2
+			}
 		}
 
 		if score > bestScore {
@@ -354,8 +382,8 @@ func (r *BattleRoom) updateBossHazardDodge(m *monsterState) {
 		return
 	}
 	if ai.dodgeDelaySec <= 0 {
-		// 刚察觉到脚下起火/落雷：等 0.25~0.40s 人类反应时间再迈步，避免 0 帧躲技能的作弊感
-		ai.dodgeDelaySec = 0.25 + r.nextRandFloat()*0.15
+		// 刚察觉到脚下起火/落雷：固定约 0.4s (0.36~0.44s) 拟人反应延迟再迈步，避免 0 帧躲技能作弊感
+		ai.dodgeDelaySec = 0.36 + r.nextRandFloat()*0.08
 		return
 	}
 	ai.dodgeDelaySec -= tickDeltaSec
@@ -429,6 +457,30 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 		ai.lastSkill = -1
 	}
 	prof := resolveBossProfile(m.spec.ActorID)
+	// 叠加玩家自定义 AI 性格与异步慢脑宏观方针
+	switch r.aiPersonality {
+	case "flank":
+		prof.interceptWeight = 0.95
+	case "kite":
+		prof.kiteBehindMinions = true
+		prof.preferredMinDist = float32(math.Max(float64(prof.preferredMinDist), 5.6))
+		prof.preferredMaxDist = float32(math.Max(float64(prof.preferredMaxDist), 9.2))
+	case "hunt_rescuer":
+		prof.lowHpFocusBonus += 0.6
+	case "feint":
+		prof.baseActionCd *= 0.92
+	}
+	if r.activeMacro != nil && !time.Now().After(r.activeMacro.ExpiresAt) {
+		switch r.activeMacro.Directive {
+		case tactics.DirectiveFlankSurround:
+			prof.interceptWeight = 0.96
+		case tactics.DirectiveKiteAttrition:
+			prof.kiteBehindMinions = true
+		case tactics.DirectiveAllInBurst:
+			prof.lowHpFocusBonus += 1.0
+		}
+	}
+	r.maybeDispatchSlowBrain(m)
 
 	// 计时器递减
 	for i := 0; i < 3; i++ {
@@ -453,6 +505,9 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 	}
 	if ai.baitCoinSec > 0 {
 		ai.baitCoinSec -= tickDeltaSec
+	}
+	if ai.feintDashCd > 0 {
+		ai.feintDashCd -= tickDeltaSec
 	}
 
 	// 血量阶段切换（65% / 30%）：微调进攻节奏并外显态度
@@ -481,6 +536,12 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 		if m.dashSec <= 0 {
 			ai.recoverSec = 0.90 // 突进后给玩家明确的喘息反打窗口
 			ai.intent = "recover"
+			if !ai.dashLandedHit {
+				// 假动作突进被玩家骗空：进入 1.2s 破绽易伤态（受反击 +35% 暴击伤害）
+				m.vulnerableSec = 1.2
+				r.emitBossCallout(m, "糟糕，突进扑空露出破绽了！")
+			}
+			ai.dashLandedHit = false
 		}
 		return nearestTarget, fallbackTx, fallbackTy
 	}
@@ -545,9 +606,13 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 				ai.dashLockSet = false
 			}
 			sp := m.spec.MoveSpeed * 4.2
+			if r.monsterSpeedMult > 0 {
+				sp *= r.monsterSpeedMult
+			}
 			m.dashVx, m.dashVy = float32(math.Cos(launchAng))*sp, float32(math.Sin(launchAng))*sp
 			m.dashSec = 0.55
-			r.spawnZone("boss_slam", nil, -1, true, m.x, m.y, 2.3, 0.85, 0.35, 0, m.spec.TouchDmg*6/5, 0)
+			ai.dashLandedHit = false
+			r.spawnZone("boss_slam", nil, m.team, true, m.x, m.y, 2.3, 0.85, 0.35, 0, m.spec.TouchDmg*6/5, 0)
 		}
 		return target, tx, ty
 	}
@@ -577,6 +642,27 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 		ai.hasTargetAng = true
 	}
 
+	// 虚晃假动作突进触发（feint 性格 / baited_feint 慢脑指令 / 自定义模板假动作频率；连招二段待触发期间绝不打断）
+	wantFeintDash := r.feintFreqMult > 0 && ai.comboKind == "" && ai.feintDashCd <= 0 && ai.recoverSec <= 0 && m.actionCd > 0.3 && target != nil && !targetIsFurnace && d >= 3.2 && d <= 9.5
+	if wantFeintDash {
+		chance := float32(0.012) * r.feintFreqMult
+		if r.aiPersonality == "feint" {
+			chance *= 2.4
+		}
+		if r.activeMacro != nil && r.activeMacro.Directive == tactics.DirectiveBaitedFeint && !time.Now().After(r.activeMacro.ExpiresAt) {
+			chance *= 2.0
+		}
+		if r.nextRandFloat() < chance {
+			ai.feintDashCd = float32(math.Max(5.5, 10.5/float64(clampFloat(r.feintFreqMult, 0.5, 2.0))))
+			m.windup = 0.52
+			ai.dashLockAng = ang
+			ai.dashLockSet = true
+			ai.dashLandedHit = false
+			r.emitBossCallout(m, "看剑！虚晃突进！")
+			return target, tx, ty
+		}
+	}
+
 	// 释放技能（效用打分 + Q/W/E 独立冷却；护炉模式下对靠近修士照常施法而不哑火）
 	skillDist := d
 	skillAng := ang
@@ -591,7 +677,11 @@ func (r *BattleRoom) stepBoss(m *monsterState, nearestTarget *playerState, targe
 	// 玩家式 Steering 走位
 	mvX, mvY, speedMult := r.computeBossMove(m, target, targetIsFurnace, tx, ty, d, prof)
 	if speedMult > 0 && (mvX != 0 || mvY != 0) {
-		step := m.spec.MoveSpeed * speedMult * tickDeltaSec
+		tplSpd := r.monsterSpeedMult
+		if tplSpd <= 0 {
+			tplSpd = 1.0
+		}
+		step := m.spec.MoveSpeed * tplSpd * speedMult * tickDeltaSec
 		m.x += mvX * step
 		m.y += mvY * step
 	}

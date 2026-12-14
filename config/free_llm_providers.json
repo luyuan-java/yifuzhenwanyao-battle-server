@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "modelRefreshSec": 1800,
+  "remoteConfigUrl": "",
+  "remoteRefreshSec": 600,
+  "maxStaleLatencyMs": 4500,
+  "directiveTtlMinSec": 15,
+  "directiveTtlMaxSec": 18,
+  "providers": [
+    {
+      "id": "groq",
+      "name": "Groq Free Tier",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "model": "auto",
+      "preferPatterns": [
+        "llama-4-maverick",
+        "llama-4-scout",
+        "llama-3.3-70b",
+        "deepseek-r1",
+        "qwen3",
+        "qwen-qwq",
+        "llama-3.1-8b"
+      ],
+      "denyPatterns": [
+        "whisper",
+        "guard",
+        "tts",
+        "audio",
+        "embed",
+        "moderation",
+        "vision-preview"
+      ],
+      "timeoutMs": 3200,
+      "cooldownSec": 60,
+      "priority": 1
+    },
+    {
+      "id": "cerebras",
+      "name": "Cerebras Free Tier",
+      "baseUrl": "https://api.cerebras.ai/v1",
+      "apiKeyEnv": "CEREBRAS_API_KEY",
+      "model": "auto",
+      "preferPatterns": [
+        "qwen-3-235b",
+        "qwen-3-32b",
+        "llama-4",
+        "llama-3.3-70b",
+        "deepseek"
+      ],
+      "denyPatterns": [
+        "embed",
+        "whisper",
+        "guard"
+      ],
+      "timeoutMs": 3200,
+      "cooldownSec": 60,
+      "priority": 2
+    },
+    {
+      "id": "gemini_flash",
+      "name": "Google Gemini Flash Free",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "model": "auto",
+      "preferPatterns": [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-flash"
+      ],
+      "allowPatterns": [
+        "flash"
+      ],
+      "denyPatterns": [
+        "pro",
+        "ultra",
+        "embed",
+        "tts",
+        "image",
+        "audio",
+        "thinking-exp"
+      ],
+      "timeoutMs": 3600,
+      "cooldownSec": 60,
+      "priority": 3
+    },
+    {
+      "id": "openrouter_free",
+      "name": "OpenRouter :free Cascade",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "auto",
+      "requireFreeSuffix": ":free",
+      "preferPatterns": [
+        "deepseek-r1",
+        "deepseek-chat",
+        "qwen3",
+        "llama-4",
+        "gemini-2.5-flash",
+        "glm-4",
+        "mistral"
+      ],
+      "denyPatterns": [
+        "embed",
+        "whisper",
+        "moderation"
+      ],
+      "timeoutMs": 4000,
+      "cooldownSec": 75,
+      "priority": 4
+    },
+    {
+      "id": "siliconflow_free",
+      "name": "SiliconFlow Free Models",
+      "baseUrl": "https://api.siliconflow.cn/v1",
+      "apiKeyEnv": "SILICONFLOW_API_KEY",
+      "model": "auto",
+      "allowPatterns": [
+        "Qwen/Qwen3-8B",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "THUDM/GLM-4-9B-0414",
+        "THUDM/glm-4-9b-chat",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+      ],
+      "preferPatterns": [
+        "Qwen3-8B",
+        "DeepSeek-R1-Distill",
+        "GLM-4-9B-0414",
+        "Qwen2.5-7B"
+      ],
+      "timeoutMs": 3800,
+      "cooldownSec": 60,
+      "priority": 5
+    },
+    {
+      "id": "zhipu_glm_flash",
+      "name": "Zhipu GLM-Flash Free",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "apiKeyEnv": "ZHIPU_API_KEY",
+      "model": "auto",
+      "allowPatterns": [
+        "glm-4.5-flash",
+        "glm-4-flash",
+        "glm-4-flashx"
+      ],
+      "preferPatterns": [
+        "glm-4.5-flash",
+        "glm-4-flash"
+      ],
+      "timeoutMs": 3800,
+      "cooldownSec": 60,
+      "priority": 6
+    },
+    {
+      "id": "ollama_local",
+      "name": "Local Ollama OpenAI API",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "apiKeyEnv": "",
+      "noKeyRequired": true,
+      "enabledByEnv": "YIFU_ENABLE_OLLAMA",
+      "model": "auto",
+      "preferPatterns": [
+        "qwen3",
+        "deepseek-r1",
+        "llama3",
+        "glm4",
+        "mistral"
+      ],
+      "denyPatterns": [
+        "embed",
+        "nomic"
+      ],
+      "timeoutMs": 3500,
+      "cooldownSec": 45,
+      "priority": 7
+    }
+  ]
+}
