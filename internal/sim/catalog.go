@@ -452,3 +452,102 @@ func BuildUpgradeCardsForMode(levels map[string]int, seed int64, cloneWeaponID s
 	}
 	return chosen
 }
+
+// HexCatalog 6 大规则改写型「天命海克斯 / 道果突变」（团队 Lv.3/6/9 里程碑三选一，每局最多 3 个，0 局外付费数值）。
+var HexCatalog = []UpgradeSpec{
+	{ID: "hex_still_turret", Title: "不动如山", Description: "站定满 0.8 秒进入聚神态：符法冷却加快 45%、伤害 +25%（移动即退）", IconID: "preserved-ui__icon_pavilion", Category: "hex", MaxLevel: 1},
+	{ID: "hex_xp_nova", Title: "灵珠爆煞", Description: "每次拾取经验珠或元宝时，向周围释放符法冲击波炸退清怪", IconID: "original-base__item_bomb", Category: "hex", MaxLevel: 1},
+	{ID: "hex_glass_cannon", Title: "剑走偏锋", Description: "最大气血 -25%，换取全符法伤害 +45%、移动速度 +12%", IconID: "preserved-ui__icon_sword", Category: "hex", MaxLevel: 1},
+	{ID: "hex_revive_thunder", Title: "劫雷护道", Description: "扶起队友或完成奇遇坛时劈落 4 道九霄神雷并全队回复 20% 气血", IconID: "original-base__icon_thunder", Category: "hex", MaxLevel: 1},
+	{ID: "hex_giant_talisman", Title: "法相天地", Description: "所有弹体与法阵范围 +45%、伤害 +18%，移动速度 -10%", IconID: "preserved-ui__badge_taiji", Category: "hex", MaxLevel: 1},
+	{ID: "hex_vamp_frenzy", Title: "血燃道心", Description: "气血低于 50% 时全符法伤害 +35%，且击破妖魔额外回复 +3 气血", IconID: "preserved-ui__badge_lotus", Category: "hex", MaxLevel: 1},
+}
+
+func FindHex(id string) (UpgradeSpec, bool) {
+	for _, h := range HexCatalog {
+		if h.ID == id {
+			return h, true
+		}
+	}
+	return UpgradeSpec{}, false
+}
+
+func CountOwnedHexes(levels map[string]int) int {
+	n := 0
+	for _, h := range HexCatalog {
+		if levels[h.ID] > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func BuildHexCards(levels map[string]int, seed int64) []protocol.UpgradeCardView {
+	var eligible []UpgradeSpec
+	for _, h := range HexCatalog {
+		if levels[h.ID] == 0 {
+			eligible = append(eligible, h)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	n := len(eligible)
+	chosen := make([]protocol.UpgradeCardView, 0, minInt(3, n))
+	used := make(map[int]bool, 3)
+	cursor := int(seed % int64(n))
+	if cursor < 0 {
+		cursor = -cursor
+	}
+	for i := 0; i < 3 && len(chosen) < n; i++ {
+		idx := (cursor + i*5) % n
+		for used[idx] {
+			idx = (idx + 1) % n
+		}
+		used[idx] = true
+		spec := eligible[idx]
+		chosen = append(chosen, protocol.UpgradeCardView{
+			UpgradeID:   spec.ID,
+			Title:       spec.Title,
+			Description: spec.Description,
+			IconID:      spec.IconID,
+			Category:    spec.Category,
+			NextLevel:   1,
+		})
+	}
+	return chosen
+}
+
+// SynergySpec 跨武器「五行相生连携」：凑齐两把指定武器自动觉醒实战化学反应。
+type SynergySpec struct {
+	ID          string
+	Title       string
+	WeaponA     string
+	WeaponB     string
+	Description string
+}
+
+var SynergyCatalog = []SynergySpec{
+	{ID: "syn_thunder_fire", Title: "雷火交加", WeaponA: "weapon_thunder", WeaponB: "weapon_molotov", Description: "落雷引爆附近火场，触发大范围雷火天爆"},
+	{ID: "syn_frost_blade", Title: "寒露冰刃", WeaponA: "weapon_dagger", WeaponB: "weapon_gourd", Description: "飞刀附带寒霜减速，对减速目标伤害 +25%"},
+	{ID: "syn_sword_bagua", Title: "万剑八卦", WeaponA: "weapon_sword", WeaponB: "weapon_book", Description: "飞剑齐射附带八卦分裂剑气并回复气血"},
+}
+
+func HasSynergy(levels map[string]int, synergyID string) bool {
+	for _, s := range SynergyCatalog {
+		if s.ID == synergyID {
+			return levels[s.WeaponA] > 0 && levels[s.WeaponB] > 0
+		}
+	}
+	return false
+}
+
+func ActivePlayerSynergies(levels map[string]int) []SynergySpec {
+	var out []SynergySpec
+	for _, s := range SynergyCatalog {
+		if levels[s.WeaponA] > 0 && levels[s.WeaponB] > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}

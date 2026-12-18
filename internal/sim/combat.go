@@ -1,6 +1,12 @@
 package sim
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/luyuan-java/yifuzhenwanyao-battle-server/internal/protocol"
+)
 
 func heroUltimateMeta(heroID string) (title, iconID, spriteID string) {
 	switch heroID {
@@ -95,6 +101,12 @@ func (r *BattleRoom) effectiveDamageMult(p *playerState) float32 {
 			per += float32(lvl-1) * 0.02
 		}
 		m *= 1 + float32(p.daoxinStacks)*per
+	}
+	if p.upgradeLevels["hex_still_turret"] > 0 && p.stillSec >= 0.8 {
+		m *= 1.25
+	}
+	if p.upgradeLevels["hex_vamp_frenzy"] > 0 && p.maxHp > 0 && p.hp*2 <= p.maxHp {
+		m *= 1.35
 	}
 	return m
 }
@@ -276,17 +288,28 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 		sprite = applyProjectileVfxSkin(sprite, p.equippedVfxID)
 		aoe := 1 + p.aoeRadiusBonus
 		switch spec.ID {
-		case "weapon_sword": // 追踪锁敌
+		case "weapon_sword": // 追踪锁敌（万剑八卦连携：齐射附加分裂追踪剑气并回复气血）
 			n := 1 + extra
 			for i := 0; i < n; i++ {
 				ang := baseAngle + (float64(i)-float64(n-1)/2.0)*0.32
-				r.newProjectile(p, sprite, ang, 9.5, dmg, 0.8, 1.9).homing = true
+				pr := r.newProjectile(p, sprite, ang, 9.5, dmg, 0.8, 1.9)
+				pr.homing = true
+				pr.sourceWeapon = spec.ID
 			}
-		case "weapon_dagger": // 高速多穿透
+			if HasSynergy(p.upgradeLevels, "syn_sword_bagua") && p.synergyCd <= 0 {
+				p.synergyCd = 0.8
+				pr := r.newProjectile(p, sprite, baseAngle+0.42, 10.5, maxInt(1, dmg*9/10), 0.9, 2.0)
+				pr.homing = true
+				pr.sourceWeapon = spec.ID
+				p.hp = minInt(p.maxHp, p.hp+2)
+			}
+		case "weapon_dagger": // 高速多穿透（寒露冰刃连携：附带寒霜减速与破冰增伤）
 			n := 1 + extra
 			for i := 0; i < n; i++ {
 				ang := baseAngle + (float64(i)-float64(n-1)/2.0)*0.12
-				r.newProjectile(p, sprite, ang, 16, dmg*8/10, 0.6, 1.0).pierce = 2 + lvl/2
+				pr := r.newProjectile(p, sprite, ang, 16, dmg*8/10, 0.6, 1.0)
+				pr.pierce = 2 + lvl/2
+				pr.sourceWeapon = spec.ID
 			}
 		case "weapon_shuriken": // 环绕周身护体清场（每 0.5 秒可重复命中同一目标，旧一轮转完才补新一轮）
 			if r.hasOrbiters(p.playerID) {
@@ -299,6 +322,7 @@ func (r *BattleRoom) firePlayerWeapons(p *playerState) bool {
 				pr.orbitRad = 1.85
 				pr.orbitAng = float64(i) * 2 * math.Pi / float64(n)
 				pr.pierce = 999
+				pr.sourceWeapon = spec.ID
 			}
 		case "weapon_thunder": // 天雷落点 AOE（短预警后爆发）
 			strikes := 1 + extra/2
@@ -397,33 +421,54 @@ func (r *BattleRoom) stepProjectiles() {
 			}
 		} else {
 			owner := r.players[proj.ownerID]
-			for _, m := range r.monsters {
-				if m.hp <= 0 || proj.hitCooldowns[m.entityID] > 0 {
+			for _, b := range r.barrels {
+				if b.exploded || (IsDoufaMode(r.mode) && b.team != proj.team) {
 					continue
 				}
-				if IsDoufaMode(r.mode) && m.team != proj.team {
-					continue
+				if dist2D(proj.x, proj.y, b.x, b.y) <= proj.radius+0.85 {
+					r.detonateBarrel(b, proj.ownerID)
+					if !proj.orbit && proj.pierce <= 0 {
+						consumed = true
+						break
+					}
 				}
-				hitDist := proj.radius
-				if m.spec.IsBoss {
-					hitDist += 0.65
-				}
-				if dist2D(proj.x, proj.y, m.x, m.y) > hitDist {
-					continue
-				}
-				r.damageMonster(m, proj.damage, proj.ownerID)
-				if !proj.orbit && proj.pierce <= 0 {
-					consumed = true
-					break
-				}
-				if proj.hitCooldowns == nil {
-					proj.hitCooldowns = make(map[int64]float32)
-				}
-				if proj.orbit {
-					proj.hitCooldowns[m.entityID] = 0.5 // 环绕旋镖每 0.5 秒可再次切割同一目标
-				} else {
-					proj.pierce--
-					proj.hitCooldowns[m.entityID] = 99
+			}
+			if !consumed {
+				for _, m := range r.monsters {
+					if m.hp <= 0 || proj.hitCooldowns[m.entityID] > 0 {
+						continue
+					}
+					if IsDoufaMode(r.mode) && m.team != proj.team {
+						continue
+					}
+					hitDist := proj.radius
+					if m.spec.IsBoss {
+						hitDist += 0.65
+					}
+					if dist2D(proj.x, proj.y, m.x, m.y) > hitDist {
+						continue
+					}
+					hitDmg := proj.damage
+					if proj.sourceWeapon == "weapon_dagger" && owner != nil && HasSynergy(owner.upgradeLevels, "syn_frost_blade") {
+						if m.chillSec > 0 {
+							hitDmg = maxInt(hitDmg+1, hitDmg*125/100)
+						}
+						m.chillSec = 2.5
+					}
+					r.damageMonster(m, hitDmg, proj.ownerID)
+					if !proj.orbit && proj.pierce <= 0 {
+						consumed = true
+						break
+					}
+					if proj.hitCooldowns == nil {
+						proj.hitCooldowns = make(map[int64]float32)
+					}
+					if proj.orbit {
+						proj.hitCooldowns[m.entityID] = 0.5 // 环绕旋镖每 0.5 秒可再次切割同一目标
+					} else {
+						proj.pierce--
+						proj.hitCooldowns[m.entityID] = 99
+					}
 				}
 			}
 			if !consumed && duel {
@@ -497,9 +542,26 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 	}
 	owner := r.players[z.ownerID]
 	if z.damage > 0 {
+		for _, b := range r.barrels {
+			if !b.exploded && (!IsDoufaMode(r.mode) || b.team == z.team) && dist2D(z.x, z.y, b.x, b.y) <= z.radius+0.7 {
+				r.detonateBarrel(b, z.ownerID)
+			}
+		}
 		for _, m := range r.monsters {
 			if m.hp > 0 && (!IsDoufaMode(r.mode) || m.team == z.team) && dist2D(z.x, z.y, m.x, m.y) <= z.radius {
 				r.damageMonster(m, z.damage, z.ownerID)
+			}
+		}
+		// 雷火交加连携：落雷命中友方火场附近直接引爆雷火天爆
+		if z.kind == "thunder" && owner != nil && HasSynergy(owner.upgradeLevels, "syn_thunder_fire") && owner.synergyCd <= 0 {
+			for _, fz := range r.zones {
+				if fz != z && fz.kind == "fire" && !fz.hostile && fz.team == z.team && fz.ttlSec > 0 &&
+					dist2D(z.x, z.y, fz.x, fz.y) <= z.radius+fz.radius+1.8 {
+					owner.synergyCd = 1.2
+					r.spawnZone("combo_blast", owner, z.team, false, (z.x+fz.x)*0.5, (z.y+fz.y)*0.5,
+						3.4+owner.aoeRadiusBonus, 0, 0.45, 0, maxInt(1, z.damage*14/10), 0)
+					break
+				}
 			}
 		}
 	}
@@ -518,12 +580,14 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 	}
 }
 
-// triggerWuxingResonance 每 20 秒触发全队五行共鸣波（组队人数越多共鸣越强，鼓励开黑配合）。
+// triggerWuxingResonance 每 20 秒触发全队五行共鸣波；队内拥有 >=3 种不同英雄时自动升级为「五行合鸣」（伤害 +35%、范围 +1.0、全队 3 秒冷却加速）。
 func (r *BattleRoom) triggerWuxingResonance() {
 	aliveTeamCount := [2]int{}
+	heroSets := [2]map[string]bool{{}, {}}
 	for _, p := range r.players {
 		if !p.downed {
 			aliveTeamCount[p.team]++
+			heroSets[p.team][p.heroID] = true
 		}
 	}
 	for _, pid := range r.playerOrder {
@@ -532,9 +596,181 @@ func (r *BattleRoom) triggerWuxingResonance() {
 			continue
 		}
 		squadBonus := float32(1.0) + float32(maxInt(0, aliveTeamCount[p.team]-1))*0.10
+		radius := float32(3.6) + p.aoeRadiusBonus
+		if len(heroSets[p.team]) >= 3 {
+			squadBonus *= 1.35
+			radius += 1.0
+			p.hasteBoostSec = 3.0
+		}
 		dmg := int(float32(22+r.wave*5) * r.effectiveDamageMult(p) * squadBonus)
 		heal := int(float32(8) * squadBonus)
-		r.spawnZone("bagua", p, p.team, false, p.x, p.y, 3.6+p.aoeRadiusBonus, 0, 0.7, 0, dmg, heal)
+		r.spawnZone("bagua", p, p.team, false, p.x, p.y, radius, 0, 0.7, 0, dmg, heal)
+	}
+}
+
+func (r *BattleRoom) broadcastBattleEvent(team int, tag, title, text string) {
+	env := protocol.ServerEnvelope{
+		Type:         "emote_broadcast",
+		ServerTimeMs: time.Now().UnixMilli(),
+		MatchID:      r.matchID,
+		RoomID:       r.roomID,
+		EmoteEvent: &protocol.EmoteBroadcastView{
+			PlayerID: tag,
+			Nickname: title,
+			EmoteID:  text,
+		},
+	}
+	if IsDoufaMode(r.mode) && team >= 0 {
+		r.broadcastToTeam(team, env)
+	} else {
+		r.broadcast(env)
+	}
+}
+
+// maybeTriggerXpNova 天命海克斯「灵珠爆煞」：拾取经验/元宝时向周围释放冲击波清怪。
+func (r *BattleRoom) maybeTriggerXpNova(p *playerState) {
+	if p == nil || p.downed || p.upgradeLevels["hex_xp_nova"] <= 0 || p.xpNovaCd > 0 {
+		return
+	}
+	p.xpNovaCd = 0.45
+	dmg := int(float32(18+r.teamLevel[p.team]*5) * r.effectiveDamageMult(p))
+	r.spawnZone("xp_nova", p, p.team, false, p.x, p.y, 3.2+p.aoeRadiusBonus, 0, 0.35, 0, dmg, 0)
+}
+
+// triggerReviveThunder 天命海克斯「劫雷护道」：扶起队友或完成奇遇坛时召唤 4 道神雷并全队回血 20%。
+func (r *BattleRoom) triggerReviveThunder(p *playerState) {
+	if p == nil || r.settled {
+		return
+	}
+	dmg := int(float32(36+r.teamLevel[p.team]*8) * r.effectiveDamageMult(p))
+	for i := 0; i < 4; i++ {
+		ang := float64(i) * (math.Pi / 2.0)
+		tx, ty := r.clampToTeamArena(p.team, p.x+float32(math.Cos(ang))*3.2, p.y+float32(math.Sin(ang))*3.2)
+		r.spawnZone("thunder", p, p.team, false, tx, ty, 2.2+p.aoeRadiusBonus, 0.15, 0.35, 0, dmg, 0)
+	}
+	for _, ally := range r.players {
+		if !ally.downed && ally.team == p.team {
+			ally.hp = minInt(ally.maxHp, ally.hp+maxInt(10, ally.maxHp/5))
+		}
+	}
+}
+
+// spawnGreedElite 风险奇遇「贪财聚妖坛」：站满召唤贪财精英，击破必掉双倍法宝宝箱 + 80 灵币。
+func (r *BattleRoom) spawnGreedElite(sx, sy float32) {
+	spec := MiniBossSpec
+	if r.shrineCount%2 == 0 {
+		spec = BossGoldToadSpec
+	}
+	scale := 0.75 + float32(maxInt(1, r.wave))*0.08
+	elite := r.newMonster(spec, scale, sx+2.2, sy, 0)
+	elite.elite = true
+	elite.greedBounty = true
+	r.pendingMonsters = append(r.pendingMonsters, elite)
+	r.broadcastBattleEvent(0, "event:greed", "贪财招财签",
+		fmt.Sprintf("全队激活聚妖坛！击破贪财精英【%s】必掉双倍法宝宝箱 + 80 灵币！", spec.Name))
+}
+
+// stepBarrels 战场可交互机关「新春爆竹炸药桶」：定时刷新、贴近引燃或符法击爆，炸清小怪并打出首领破绽。
+func (r *BattleRoom) stepBarrels() {
+	teams := 1
+	if IsDoufaMode(r.mode) {
+		teams = 2
+	}
+	if r.elapsedSec >= r.nextBarrelAtSec {
+		r.nextBarrelAtSec = r.elapsedSec + 26.0
+		for t := 0; t < teams; t++ {
+			cnt := 0
+			for _, b := range r.barrels {
+				if !b.exploded && b.team == t {
+					cnt++
+				}
+			}
+			if cnt >= 2 {
+				continue
+			}
+			cx := r.teamCenterX(t)
+			ang := float64(r.nextRandFloat()) * math.Pi * 2.0
+			dist := float32(4.5 + r.nextRandFloat()*8.5)
+			bx, by := r.clampToTeamArena(t, cx+float32(math.Cos(ang))*dist, float32(math.Sin(ang))*dist)
+			r.nextEntityID++
+			r.barrels = append(r.barrels, &barrelState{
+				entityID: r.nextEntityID,
+				team:     t,
+				x:        bx,
+				y:        by,
+			})
+		}
+	}
+	for _, b := range r.barrels {
+		if b.exploded {
+			continue
+		}
+		if b.fuseSec > 0 {
+			b.fuseSec -= tickDeltaSec
+			if b.fuseSec <= 0 {
+				r.detonateBarrel(b, "")
+			}
+			continue
+		}
+		// 玩家贴近擦过即可引燃导火索（0.65 秒后炸开，绝不炸伤玩家）
+		for _, pid := range r.playerOrder {
+			p := r.players[pid]
+			if !p.downed && (!IsDoufaMode(r.mode) || p.team == b.team) && dist2D(p.x, p.y, b.x, b.y) <= 1.35 {
+				b.fuseSec = 0.65
+				break
+			}
+		}
+	}
+	kept := r.barrels[:0]
+	for _, b := range r.barrels {
+		if !b.exploded {
+			kept = append(kept, b)
+		}
+	}
+	r.barrels = kept
+}
+
+func (r *BattleRoom) detonateBarrel(b *barrelState, ownerID string) {
+	if b == nil || b.exploded {
+		return
+	}
+	b.exploded = true
+	const blastRadius = float32(5.2)
+	dmg := 75 + r.wave*24
+	if owner, ok := r.players[ownerID]; ok {
+		dmg = int(float32(dmg) * r.effectiveDamageMult(owner))
+	}
+	r.spawnZone("firecracker", r.players[ownerID], b.team, false, b.x, b.y, blastRadius, 0, 0.55, 0, 0, 0)
+	for _, m := range r.monsters {
+		if m.hp <= 0 || (IsDoufaMode(r.mode) && m.team != b.team) {
+			continue
+		}
+		if dist2D(b.x, b.y, m.x, m.y) <= blastRadius {
+			r.damageMonster(m, dmg, ownerID)
+			if m.hp > 0 && (m.spec.IsBoss || m.elite) && m.vulnerableSec < 1.2 {
+				m.vulnerableSec = 1.2 // 爆竹震晕首领/精英，打出 1.2s 破绽易伤窗
+			}
+		}
+	}
+	// 溅落 3 颗招财元宝
+	for i := 0; i < 3; i++ {
+		ang := float64(i) * (2.0 * math.Pi / 3.0)
+		cx, cy := r.clampToTeamArena(b.team, b.x+float32(math.Cos(ang))*1.1, b.y+float32(math.Sin(ang))*1.1)
+		r.nextEntityID++
+		r.appendPickup(&pickupState{
+			entityID: r.nextEntityID,
+			kind:     "coin",
+			spriteID: "original-base__item_regen",
+			x:        cx,
+			y:        cy,
+			value:    int(float32(8) * r.rewardMult),
+		})
+	}
+	// 连锁引爆邻近爆竹桶
+	for _, other := range r.barrels {
+		if !other.exploded && other.team == b.team && dist2D(b.x, b.y, other.x, other.y) <= blastRadius {
+			r.detonateBarrel(other, ownerID)
+		}
 	}
 }
 

@@ -155,6 +155,9 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 		if killer.lifestealPerKill > 0 && !killer.downed {
 			killer.hp = minInt(killer.maxHp, killer.hp+killer.lifestealPerKill)
 		}
+		if killer.upgradeLevels["hex_vamp_frenzy"] > 0 && !killer.downed && killer.maxHp > 0 && killer.hp*2 <= killer.maxHp {
+			killer.hp = minInt(killer.maxHp, killer.hp+3)
+		}
 		if killer.upgradeLevels["passive_daoxin_stack"] > 0 && killer.daoxinStacks < 5 {
 			killer.daoxinKills++
 			if killer.daoxinKills >= 12 {
@@ -178,6 +181,20 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 		chests := maxInt(1, len(r.players))
 		if IsDoufaMode(r.mode) {
 			chests = maxInt(1, r.teamMemberCount(maxInt(0, killerTeam)))
+		}
+		if m.greedBounty {
+			chests *= 2 // 贪财精英双倍法宝宝箱 + 每人额外 80 灵币
+			for _, p := range r.players {
+				if p.team == m.team {
+					p.coinsCollected += int(float32(80) * r.rewardMult)
+				}
+			}
+			r.broadcastBattleEvent(m.team, "event:greed_win", "招财大捷",
+				"击破贪财精英！双倍法宝宝箱 + 80 招财灵币已落袋！")
+		} else if !IsPvpMode(r.mode) && r.nextRandFloat() < 0.15 {
+			chests++ // 鸿运爆箱（15% 概率额外爆 1 只招财法宝宝箱）
+			r.broadcastBattleEvent(m.team, "event:jackpot", "鸿运爆箱",
+				"天降祥瑞！首领额外爆出 1 只招财法宝宝箱！")
 		}
 		for i := 0; i < chests; i++ {
 			ang := float64(i) * 2 * math.Pi / float64(chests)
@@ -340,6 +357,12 @@ func (r *BattleRoom) stepMonsters() {
 				m.vulnerableSec = 0
 			}
 		}
+		if m.chillSec > 0 {
+			m.chillSec -= tickDeltaSec
+			if m.chillSec < 0 {
+				m.chillSec = 0
+			}
+		}
 		if m.spec.IsBoss && r.weeklyAffix.ID == "wuxing_mu" && !IsPvpMode(r.mode) {
 			m.regenAccum += tickDeltaSec
 			if m.regenAccum >= 12.0 {
@@ -414,6 +437,13 @@ func (r *BattleRoom) stepMonsters() {
 			spdMult := r.monsterSpeedMult
 			if spdMult <= 0 {
 				spdMult = 1.0
+			}
+			if m.chillSec > 0 {
+				if m.spec.IsBoss {
+					spdMult *= 0.82
+				} else {
+					spdMult *= 0.65
+				}
 			}
 			step := m.spec.MoveSpeed * spdMult * move * tickDeltaSec
 			moveAng := ang

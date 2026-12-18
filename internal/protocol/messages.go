@@ -88,6 +88,7 @@ type BattleSnapshot struct {
 	Projectiles      []ProjectileView `json:"projectiles"`
 	Pickups          []PickupView     `json:"pickups"`
 	Shrines          []ShrineView     `json:"shrines"`
+	Barrels          []BarrelView     `json:"barrels"`
 	// 模式与阵营：合作模式只用下标 0；演武/斗法按玩家 Team 取各自队伍修为/比分/灵气
 	Mode         string     `json:"mode"`
 	TimeLimitSec float32    `json:"timeLimitSec"`
@@ -183,6 +184,7 @@ type PlayerView struct {
 	Relics           []RelicView         `json:"relics"`
 	DaoxinStacks     int                 `json:"daoxinStacks"`
 	PveForgeLevel    int                 `json:"pveForgeLevel"`
+	ActiveSynergies  []string            `json:"activeSynergies"`
 }
 
 type MonsterView struct {
@@ -223,7 +225,7 @@ type PickupView struct {
 
 type ShrineView struct {
 	ShrineID    string  `json:"shrineId"`
-	Kind        string  `json:"kind"` // "shrine_gold_pot" | "shrine_thunder_seal" | "shrine_healing_spring"
+	Kind        string  `json:"kind"` // "shrine_gold_pot" | "shrine_thunder_seal" | "shrine_healing_spring" | "shrine_greed_altar" | "shrine_wandering_merchant"
 	Title       string  `json:"title"`
 	X           float32 `json:"x"`
 	Y           float32 `json:"y"`
@@ -232,12 +234,21 @@ type ShrineView struct {
 	Completed   bool    `json:"completed"`
 }
 
+// BarrelView 战场可交互机关：新春爆竹炸药桶（击中或贴近引燃，炸开清屏并打出首领破绽）。
+type BarrelView struct {
+	EntityID      int64   `json:"entityId"`
+	Team          int     `json:"team"`
+	X             float32 `json:"x"`
+	Y             float32 `json:"y"`
+	FuseRemaining float32 `json:"fuseRemaining"`
+}
+
 type UpgradeCardView struct {
 	UpgradeID   string `json:"upgradeId"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	IconID      string `json:"iconId"`
-	Category    string `json:"category"` // "weapon" | "passive"
+	Category    string `json:"category"` // "weapon" | "passive" | "hex" | "consumable"
 	NextLevel   int    `json:"nextLevel"`
 }
 
@@ -247,6 +258,7 @@ type UpgradeOfferView struct {
 	RerollsRemaining int               `json:"rerollsRemaining"`
 	CanSkip          bool              `json:"canSkip"`
 	SkipRewardText   string            `json:"skipRewardText"`
+	IsHexOffer       bool              `json:"isHexOffer"`
 	Choices          []UpgradeCardView `json:"choices"`
 }
 

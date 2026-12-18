@@ -159,6 +159,11 @@ type playerState struct {
 	pveForgeLevel       int     // 仅 PvE 生效的免费炼器总阶数（公平局归零）
 	regenAccum          float32
 	volley              int
+	stillSec            float32         // 不动如山海克斯：站定计时
+	xpNovaCd            float32         // 灵珠爆煞海克斯冷却
+	synergyCd           float32         // 跨武器元素连携冷却
+	hasteBoostSec       float32         // 3+ 英雄五行合鸣施法加速剩余时长
+	knownSynergies      map[string]bool // 已播报觉醒的连携 ID
 	sink                *ClientSink
 }
 
@@ -200,6 +205,8 @@ type monsterState struct {
 	dashVy     float32
 	pattern    int
 	elite          bool
+	greedBounty    bool    // 贪财聚妖坛召出的风险精英：击破必掉双倍法宝宝箱 + 80 灵币
+	chillSec       float32 // 寒露冰刃连携附带的寒霜减速剩余秒数
 	regenAccum     float32
 	flankOffsetRad float64 // 个体偏转角：近战小妖按弧线包抄而非直线堆叠
 	vulnerableSec  float32 // 假动作/突进被骗空后的 1.2s 破绽易伤窗（受反击 +35% 暴击）
@@ -238,6 +245,7 @@ type projectileState struct {
 	ttlSec       float32
 	hostile      bool
 	team         int
+	sourceWeapon string
 	pierce       int
 	homing       bool
 	orbit        bool
@@ -265,6 +273,15 @@ type shrineState struct {
 	radius    float32
 	progress  float32
 	completed bool
+}
+
+type barrelState struct {
+	entityID int64
+	team     int
+	x        float32
+	y        float32
+	fuseSec  float32 // >0 表示已引燃倒计时，归零自爆
+	exploded bool
 }
 
 // BattleRoom 是单场多人联机战斗的权威模拟 Actor（单 goroutine 私有拥有全部状态）。
@@ -344,6 +361,8 @@ type BattleRoom struct {
 	projectiles      []*projectileState
 	pickups          []*pickupState
 	shrines          []*shrineState
+	barrels          []*barrelState
+	nextBarrelAtSec  float32
 	rngState            uint64
 	idleEmptySec        float32
 	abandonedTimeoutSec float32
@@ -461,6 +480,7 @@ func NewBattleRoomWithSlowBrain(req protocol.CreateSessionRequest, sharedSecret 
 		nextLevelXp:         [2]int{60, 60},
 		nextEntityID:        1000,
 		nextShrineAtSec:     18.0,
+		nextBarrelAtSec:     14.0,
 		bossSpawnedWaves:    make(map[int]bool),
 		rewardMult:          1.0,
 		playerSpeedMult:     1.0,
@@ -795,6 +815,7 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			aoeRadiusBonus:   aoeBonus,
 			thorns:           thorns,
 			pveForgeLevel:    appliedForge,
+			knownSynergies:   make(map[string]bool),
 			sink:             sink,
 		}
 		if p.nickname == "" {
@@ -875,7 +896,12 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 		if p.pendingOffer != nil && p.rerollsRemaining > 0 {
 			p.rerollsRemaining--
 			p.offerCounter++
-			cards := BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
+			var cards []protocol.UpgradeCardView
+			if p.pendingOffer.IsHexOffer {
+				cards = BuildHexCards(p.upgradeLevels, int64(r.tick)+p.offerCounter*31)
+			} else {
+				cards = BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
+			}
 			p.pendingOffer.RerollsRemaining = p.rerollsRemaining
 			p.pendingOffer.Choices = cards
 			r.sendToPlayer(p, protocol.ServerEnvelope{
@@ -997,6 +1023,26 @@ func (r *BattleRoom) applyUpgradeChoice(p *playerState, upgradeID string) {
 	case "passive_protection":
 		p.maxHp += 25
 		p.hp += 25
+	case "hex_glass_cannon":
+		p.maxHp = maxInt(40, p.maxHp*3/4)
+		if p.hp > p.maxHp {
+			p.hp = p.maxHp
+		}
+		p.damageMult += 0.45
+		p.moveSpeed *= 1.12
+	case "hex_giant_talisman":
+		p.aoeRadiusBonus += 0.45
+		p.damageMult += 0.18
+		p.moveSpeed *= 0.90
+	}
+	if p.knownSynergies == nil {
+		p.knownSynergies = make(map[string]bool)
+	}
+	for _, syn := range ActivePlayerSynergies(p.upgradeLevels) {
+		if !p.knownSynergies[syn.ID] {
+			p.knownSynergies[syn.ID] = true
+			r.broadcastBattleEvent(p.team, "synergy:"+syn.ID, p.nickname, "觉醒五行连携【"+syn.Title+"】："+syn.Description)
+		}
 	}
 	p.pendingOffer = nil
 	p.offerWaitSec = 0
@@ -1069,9 +1115,12 @@ func (r *BattleRoom) stepSimulation() {
 	// 3. 刷怪与首领控制
 	r.stepSpawning()
 
-	// 4. 弹体推进与命中判定 + 地面法阵/Boss 红圈
+	// 4. 弹体推进与命中判定 + 地面法阵/Boss 红圈 + 战场爆竹机关桶
 	r.stepProjectiles()
 	r.stepZones()
+	if r.mode != ModeDuel {
+		r.stepBarrels()
+	}
 
 	// 5. 妖魔行为（近战/远程/冲锋/增益/分裂 + Boss 招式）与碰撞伤害
 	r.stepMonsters()
@@ -1287,6 +1336,9 @@ func (r *BattleRoom) stepPlayers() {
 						if helper.upgradeLevels["passive_daoxin_stack"] > 0 && helper.daoxinStacks < 5 {
 							helper.daoxinStacks++ // 扶起队友直接叠加 1 层道心（复活者自身层数也完整保留）
 						}
+						if helper.upgradeLevels["hex_revive_thunder"] > 0 {
+							r.triggerReviveThunder(helper)
+						}
 					}
 				}
 			} else if p.reviveProgress > 0 {
@@ -1300,6 +1352,20 @@ func (r *BattleRoom) stepPlayers() {
 		dx := p.inputX * p.moveSpeed * tickDeltaSec
 		dy := p.inputY * p.moveSpeed * tickDeltaSec
 		p.moving = (dx*dx + dy*dy) > 0.00001
+		if p.moving {
+			p.stillSec = 0
+		} else {
+			p.stillSec += tickDeltaSec
+		}
+		if p.xpNovaCd > 0 {
+			p.xpNovaCd -= tickDeltaSec
+		}
+		if p.synergyCd > 0 {
+			p.synergyCd -= tickDeltaSec
+		}
+		if p.hasteBoostSec > 0 {
+			p.hasteBoostSec -= tickDeltaSec
+		}
 		if math.Abs(float64(dx)) > 0.001 {
 			p.facingLeft = dx < 0
 		}
@@ -1334,7 +1400,17 @@ func (r *BattleRoom) stepPlayers() {
 		p.attackCooldownSec -= tickDeltaSec
 		if p.attackCooldownSec <= 0 {
 			if r.firePlayerWeapons(p) {
-				p.attackCooldownSec = 0.62 * p.cooldownMult
+				cd := 0.62 * p.cooldownMult
+				if p.upgradeLevels["hex_still_turret"] > 0 && p.stillSec >= 0.8 {
+					cd *= 0.55 // 不动如山：站定满 0.8 秒冷却加快 45%
+				}
+				if p.hasteBoostSec > 0 {
+					cd *= 0.78 // 五行合鸣加速
+				}
+				if cd < 0.16 {
+					cd = 0.16
+				}
+				p.attackCooldownSec = cd
 			}
 		}
 	}
@@ -1413,11 +1489,13 @@ func (r *BattleRoom) stepPickups() {
 				switch pk.kind {
 				case "xp":
 					r.teamXp[p.team] += pk.value
+					r.maybeTriggerXpNova(p)
 				case "coin":
 					p.coinsCollected += pk.value
 					if r.mode == ModeGuardFurnace && r.furnaceHp > 0 {
 						r.furnaceHp = minInt(r.furnaceMaxHp, r.furnaceHp+15) // 拾取元宝自动修补招财聚宝炉
 					}
+					r.maybeTriggerXpNova(p)
 				case "heal":
 					p.hp = minInt(p.maxHp, p.hp+25)
 				case "chest":
@@ -1454,13 +1532,26 @@ func (r *BattleRoom) triggerTeamUpgradeOffers(team int) {
 			continue
 		}
 		p.offerCounter++
+		seed := int64(r.tick) + int64(idx)*17 + p.offerCounter*13
+		isHex := r.teamLevel[team]%3 == 0 && CountOwnedHexes(p.upgradeLevels) < 3
+		var choices []protocol.UpgradeCardView
+		if isHex {
+			choices = BuildHexCards(p.upgradeLevels, seed)
+			if len(choices) == 0 {
+				isHex = false
+			}
+		}
+		if !isHex {
+			choices = BuildUpgradeCardsForMode(p.upgradeLevels, seed, r.cloneWeaponID)
+		}
 		offer := &protocol.UpgradeOfferView{
 			OfferID:          p.offerCounter,
 			TeamLevel:        r.teamLevel[team],
 			RerollsRemaining: p.rerollsRemaining,
 			CanSkip:          true,
 			SkipRewardText:   "跳过：立即回复 15% 气血并获得 15 团队经验",
-			Choices:          BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+int64(idx)*17+p.offerCounter*13, r.cloneWeaponID),
+			IsHexOffer:       isHex,
+			Choices:          choices,
 		}
 		p.pendingOffer = offer
 		p.offerWaitSec = 0
@@ -1483,6 +1574,7 @@ func (r *BattleRoom) stepShrines() {
 			{"shrine_gold_pot", "招财聚宝阵"},
 			{"shrine_thunder_seal", "镇妖雷印坛"},
 			{"shrine_healing_spring", "清荷回春泉"},
+			{"shrine_greed_altar", "贪财聚妖坛（召精英掉双宝）"},
 		}
 		pick := kinds[r.shrineCount%len(kinds)]
 		ang := float64(r.nextRandFloat()) * math.Pi * 2.0
@@ -1521,6 +1613,12 @@ func (r *BattleRoom) stepShrines() {
 					if s.kind == "shrine_wandering_merchant" {
 						r.grantRandomRelic(p) // 云游道商免费全队赐宝 / 法宝升 1 阶
 					}
+					if !p.downed && p.upgradeLevels["hex_revive_thunder"] > 0 {
+						r.triggerReviveThunder(p)
+					}
+				}
+				if s.kind == "shrine_greed_altar" {
+					r.spawnGreedElite(s.x, s.y)
 				}
 				r.teamXp[0] += 45
 			}
@@ -1702,6 +1800,24 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 				Evolved:       evolvedTitle != "",
 			})
 		}
+		for _, spec := range HexCatalog {
+			if p.upgradeLevels[spec.ID] <= 0 {
+				continue
+			}
+			activeDetails = append(activeDetails, protocol.PlayerAbilityView{
+				AbilityID: spec.ID,
+				Title:     spec.Title,
+				IconID:    spec.IconID,
+				Category:  "hex",
+				Level:     1,
+				MaxLevel:  1,
+			})
+		}
+		activeSyns := ActivePlayerSynergies(p.upgradeLevels)
+		synTitles := make([]string, 0, len(activeSyns))
+		for _, syn := range activeSyns {
+			synTitles = append(synTitles, syn.Title)
+		}
 		ultTitle, ultIcon, _ := heroUltimateMeta(p.heroID)
 		ultMaxCd := float32(8.0) - r.formation.UltCdBonus
 		if ultMaxCd < 3.0 {
@@ -1758,6 +1874,7 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 			Relics:           relics,
 			DaoxinStacks:     p.daoxinStacks,
 			PveForgeLevel:    p.pveForgeLevel,
+			ActiveSynergies:  synTitles,
 		})
 	}
 	monsters := make([]protocol.MonsterView, 0, len(r.monsters))
@@ -1824,6 +1941,19 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 			Completed: s.completed,
 		})
 	}
+	barrels := make([]protocol.BarrelView, 0, len(r.barrels))
+	for _, b := range r.barrels {
+		if b.exploded || !r.entityVisibleToTeam(filterTeam, b.team, b.x) {
+			continue
+		}
+		barrels = append(barrels, protocol.BarrelView{
+			EntityID:      b.entityID,
+			Team:          b.team,
+			X:             b.x,
+			Y:             b.y,
+			FuseRemaining: float32(math.Max(0, float64(b.fuseSec))),
+		})
+	}
 	zones := make([]protocol.ZoneView, 0, len(r.zones))
 	for _, z := range r.zones {
 		if !r.entityVisibleToTeam(filterTeam, z.team, z.x) {
@@ -1861,6 +1991,7 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 		Projectiles:          projectiles,
 		Pickups:              pickups,
 		Shrines:              shrines,
+		Barrels:              barrels,
 		Mode:                 r.mode,
 		TimeLimitSec:         r.timeLimitSec,
 		TeamLevels:           append([]int(nil), r.teamLevel[:]...),

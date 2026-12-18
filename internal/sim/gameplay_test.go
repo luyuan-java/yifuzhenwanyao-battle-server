@@ -585,3 +585,186 @@ func TestPetSyncAndDoufaAirdropTauntZeroStatDiff(t *testing.T) {
 		t.Fatalf("airdrop taunt banner must never alter elite stats: with=%+v without=%+v", eWithTaunt, eNoTaunt)
 	}
 }
+
+func TestHexMilestoneOffersRerollAndRuleModifiers(t *testing.T) {
+	r := newTestRoom(t, ModeCoop, 5, "a")
+	p := r.players["a"]
+
+	// 团队 Lv.3 里程碑应下发 3 张天命海克斯（category=="hex", IsHexOffer==true），重随保持海克斯池
+	r.teamLevel[0] = 3
+	r.triggerTeamUpgradeOffers(0)
+	if p.pendingOffer == nil || !p.pendingOffer.IsHexOffer || len(p.pendingOffer.Choices) != 3 {
+		t.Fatalf("expected 3-choice hex offer at Lv.3, got %+v", p.pendingOffer)
+	}
+	for _, c := range p.pendingOffer.Choices {
+		if c.Category != "hex" {
+			t.Fatalf("Lv.3 milestone card must be hex, got %+v", c)
+		}
+	}
+	r.handleClientMsg("a", protocol.ClientMessage{Type: "reroll_upgrade"})
+	if !p.pendingOffer.IsHexOffer || len(p.pendingOffer.Choices) != 3 || p.pendingOffer.Choices[0].Category != "hex" {
+		t.Fatalf("rerolling a hex offer must stay in hex pool, got %+v", p.pendingOffer)
+	}
+
+	// 验证不动如山（站定 >=0.8s 增伤且降冷却）与血燃道心（半血以下增伤+击杀回血）
+	baseDmg := r.effectiveDamageMult(p)
+	p.upgradeLevels["hex_still_turret"] = 1
+	p.stillSec = 1.0
+	if r.effectiveDamageMult(p) <= baseDmg*1.20 {
+		t.Fatalf("hex_still_turret should boost damage when standing still")
+	}
+	p.stillSec = 0
+	p.upgradeLevels["hex_vamp_frenzy"] = 1
+	p.hp = p.maxHp / 3
+	if r.effectiveDamageMult(p) <= baseDmg*1.30 {
+		t.Fatalf("hex_vamp_frenzy should boost damage below 50%% hp")
+	}
+	hpBefore := p.hp
+	mob := r.newMonster(NormalMonsters[0], 1, 2, 0, 0)
+	r.onMonsterKilled(mob, p.playerID)
+	if p.hp != hpBefore+3 {
+		t.Fatalf("hex_vamp_frenzy should heal +3 on low-hp kill, got %d -> %d", hpBefore, p.hp)
+	}
+
+	// 验证灵珠爆煞（拾取经验触发 xp_nova 冲击波）
+	p.upgradeLevels["hex_xp_nova"] = 1
+	r.pickups = append(r.pickups, &pickupState{entityID: 9001, kind: "xp", x: p.x, y: p.y, value: 5})
+	r.zones = nil
+	r.stepPickups()
+	foundNova := false
+	for _, z := range r.zones {
+		if z.kind == "xp_nova" {
+			foundNova = true
+		}
+	}
+	if !foundNova {
+		t.Fatalf("hex_xp_nova must spawn xp_nova zone on pickup")
+	}
+
+	// 验证剑走偏锋（最大气血 -25%，伤害 +45%）
+	p2 := r.players["a"]
+	maxHp0 := p2.maxHp
+	p2.pendingOffer = &protocol.UpgradeOfferView{
+		IsHexOffer: true,
+		Choices:    []protocol.UpgradeCardView{{UpgradeID: "hex_glass_cannon", Category: "hex"}},
+	}
+	r.applyUpgradeChoice(p2, "hex_glass_cannon")
+	if p2.maxHp >= maxHp0 || p2.upgradeLevels["hex_glass_cannon"] != 1 {
+		t.Fatalf("hex_glass_cannon must reduce maxHp and activate, before=%d after=%d", maxHp0, p2.maxHp)
+	}
+}
+
+func TestWeaponSynergiesAndThreeHeroResonance(t *testing.T) {
+	r := newTestRoom(t, ModeCoop, 5, "a")
+	p := r.players["a"]
+
+	// 1. 雷火交加（掌心雷 + 三昧火符）触发 combo_blast
+	p.upgradeLevels["weapon_thunder"] = 2
+	p.upgradeLevels["weapon_molotov"] = 2
+	if !HasSynergy(p.upgradeLevels, "syn_thunder_fire") {
+		t.Fatalf("expected syn_thunder_fire active")
+	}
+	r.zones = nil
+	r.spawnZone("fire", p, 0, false, 3, 0, 2.0, 0, 3.0, 0.5, 10, 0)
+	r.spawnZone("thunder", p, 0, false, 3.5, 0, 2.0, 0, 0.3, 0, 20, 0)
+	hasCombo := false
+	for _, z := range r.zones {
+		if z.kind == "combo_blast" {
+			hasCombo = true
+		}
+	}
+	if !hasCombo {
+		t.Fatalf("thunder near fire with syn_thunder_fire must trigger combo_blast")
+	}
+
+	// 2. 寒露冰刃（飞刀 + 灵葫）附带寒霜减速 + 破冰增伤
+	p.upgradeLevels["weapon_dagger"] = 2
+	p.upgradeLevels["weapon_gourd"] = 2
+	m := r.newMonster(NormalMonsters[0], 10, p.x+1.0, p.y, 0)
+	r.monsters = []*monsterState{m}
+	pr := r.newProjectile(p, "abilities__ability_dagger", 0, 16, 20, 1.5, 1.0)
+	pr.sourceWeapon = "weapon_dagger"
+	r.stepProjectiles()
+	if m.chillSec <= 0 {
+		t.Fatalf("syn_frost_blade dagger hit must apply chillSec, got %v", m.chillSec)
+	}
+
+	// 3. 万剑八卦（飞剑 + 天书）额外分裂剑气 + 回血
+	p.upgradeLevels["weapon_sword"] = 2
+	p.upgradeLevels["weapon_book"] = 2
+	p.synergyCd = 0
+	p.hp = p.maxHp - 10
+	r.projectiles = nil
+	r.firePlayerWeapons(p)
+	if p.hp <= p.maxHp-10 {
+		t.Fatalf("syn_sword_bagua should heal caster on sword volley")
+	}
+	snap := r.buildSnapshotForTeam(-1)
+	if len(snap.Players[0].ActiveSynergies) != 3 {
+		t.Fatalf("expected 3 active synergies in snapshot, got %+v", snap.Players[0].ActiveSynergies)
+	}
+
+	// 4. 3 种不同英雄存活时触发五行合鸣并授予 3s 冷却加速
+	rSquad := newTestRoom(t, ModeCoop, 5)
+	for _, h := range []struct{ id, hero string }{{"p1", "hero_daotong"}, {"p2", "hero_lingyi"}, {"p3", "hero_leixiu"}} {
+		rSquad.handleJoin(ticket.BattleClaims{RoomID: rSquad.roomID, PlayerID: h.id, Nickname: h.id, HeroID: h.hero}, nil)
+	}
+	rSquad.triggerWuxingResonance()
+	if rSquad.players["p1"].hasteBoostSec <= 0 {
+		t.Fatalf("3+ distinct heroes must grant hasteBoostSec on wuxing resonance")
+	}
+}
+
+func TestFirecrackerBarrelsAndGreedAltarRiskReward(t *testing.T) {
+	r := newTestRoom(t, ModeCoop, 5, "a")
+	p := r.players["a"]
+
+	// 1. 爆竹桶刷新、引爆清怪、打出首领 1.2s 破绽并连锁引爆邻近桶
+	r.elapsedSec = 20
+	r.stepBarrels()
+	if len(r.barrels) != 1 {
+		t.Fatalf("expected 1 firecracker barrel spawned, got %d", len(r.barrels))
+	}
+	b1 := r.barrels[0]
+	b2 := &barrelState{entityID: 9999, team: 0, x: b1.x + 2.0, y: b1.y}
+	r.barrels = append(r.barrels, b2)
+	boss := r.newMonster(MiniBossSpec, 2.0, b1.x+1.5, b1.y, 0)
+	r.monsters = []*monsterState{boss}
+	hpBefore := boss.hp
+	r.detonateBarrel(b1, p.playerID)
+	if !b1.exploded || !b2.exploded {
+		t.Fatalf("detonating b1 must chain-detonate neighboring b2")
+	}
+	if boss.hp >= hpBefore || boss.vulnerableSec < 1.0 {
+		t.Fatalf("firecracker blast must damage boss and expose 1.2s vulnerability, hp=%d/%d vuln=%v", boss.hp, hpBefore, boss.vulnerableSec)
+	}
+
+	// 2. 贪财聚妖坛激活召出 greedBounty 精英，击杀掉双倍法宝宝箱 + 80 灵币
+	r.shrines = []*shrineState{{
+		shrineID: "greed_1",
+		kind:     "shrine_greed_altar",
+		title:    "贪财聚妖坛",
+		x:        p.x,
+		y:        p.y,
+		radius:   3.0,
+		progress: 0.99,
+	}}
+	r.pendingMonsters = nil
+	r.stepShrines()
+	if len(r.pendingMonsters) != 1 || !r.pendingMonsters[0].greedBounty {
+		t.Fatalf("completing greed altar must spawn greedBounty elite, got %+v", r.pendingMonsters)
+	}
+	greedElite := r.pendingMonsters[0]
+	r.pickups = nil
+	coinsBefore := p.coinsCollected
+	r.onMonsterKilled(greedElite, p.playerID)
+	chestCount := 0
+	for _, pk := range r.pickups {
+		if pk.kind == "chest" {
+			chestCount++
+		}
+	}
+	if chestCount < 2 || p.coinsCollected < coinsBefore+80 {
+		t.Fatalf("greed elite kill must drop >=2 chests and +80 coins, chests=%d coinDelta=%d", chestCount, p.coinsCollected-coinsBefore)
+	}
+}
