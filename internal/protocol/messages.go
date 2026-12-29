@@ -45,13 +45,17 @@ type CreateSessionResponse struct {
 
 // ClientMessage 客户端通过 WebSocket 发送的扁平指令包。
 type ClientMessage struct {
-	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "skip_upgrade" | "upgrade_relic" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "ping"
+	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "banish_upgrade" | "skip_upgrade" | "upgrade_relic" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "set_pause" | "set_speed_scale" | "spawn_ai_allies" | "ping"
 	Seq          int64   `json:"seq"`
 	MoveX        float32 `json:"moveX"`
 	MoveY        float32 `json:"moveY"`
 	UpgradeID    string  `json:"upgradeId"`
+	BanishID     string  `json:"banishId,omitempty"`
 	EmoteID      string  `json:"emoteId"`
 	EnterEndless bool    `json:"enterEndless"`
+	Paused       bool    `json:"paused,omitempty"`
+	SpeedScale   float32 `json:"speedScale,omitempty"`
+	AiAllyCount  int     `json:"aiAllyCount,omitempty"`
 }
 
 // ServerEnvelope 服务端下发给客户端的扁平消息外壳，兼容 Unity JsonUtility。
@@ -114,6 +118,11 @@ type BattleSnapshot struct {
 	PveShareCode     string  `json:"pveShareCode"`
 	BossTacticLabel  string  `json:"bossTacticLabel"`
 	BossTacticSource string  `json:"bossTacticSource"`
+	// 单人零负担控制态（单人 PvE 真暂停 / 1x-1.5x-2x 爽刷倍速 / 免费 AI 道友助战数）
+	SoloPaused     bool    `json:"soloPaused"`
+	CanSoloControl bool    `json:"canSoloControl"`
+	SpeedScale     float32 `json:"speedScale"`
+	AiAllyCount    int     `json:"aiAllyCount"`
 }
 
 // ZoneView 地面法阵/火场/灵露圈/Boss 红圈预警（WarnRemaining>0 表示预警中，尚未生效）。
@@ -170,10 +179,12 @@ type PlayerView struct {
 	Downed           bool                `json:"downed"`
 	ReviveProgress   float32             `json:"reviveProgress"`
 	Connected        bool                `json:"connected"`
-	Kills            int                 `json:"kills"`
-	CoinsCollected   int                 `json:"coinsCollected"`
-	RerollsRemaining int                 `json:"rerollsRemaining"`
-	PendingUpgrade   bool                `json:"pendingUpgrade"`
+	Kills             int                 `json:"kills"`
+	CoinsCollected    int                 `json:"coinsCollected"`
+	RerollsRemaining  int                 `json:"rerollsRemaining"`
+	BanishesRemaining int                 `json:"banishesRemaining"`
+	PendingUpgrade    bool                `json:"pendingUpgrade"`
+	IsBot             bool                `json:"isBot"`
 	ActiveAbilityIDs []string            `json:"activeAbilityIds"`
 	ActiveAbilities  []PlayerAbilityView `json:"activeAbilities"`
 	UltimateCooldown float32             `json:"ultimateCooldown"`
@@ -253,13 +264,22 @@ type UpgradeCardView struct {
 }
 
 type UpgradeOfferView struct {
-	OfferID          int64             `json:"offerId"`
-	TeamLevel        int               `json:"teamLevel"`
-	RerollsRemaining int               `json:"rerollsRemaining"`
-	CanSkip          bool              `json:"canSkip"`
-	SkipRewardText   string            `json:"skipRewardText"`
-	IsHexOffer       bool              `json:"isHexOffer"`
-	Choices          []UpgradeCardView `json:"choices"`
+	OfferID           int64             `json:"offerId"`
+	TeamLevel         int               `json:"teamLevel"`
+	RerollsRemaining  int               `json:"rerollsRemaining"`
+	BanishesRemaining int               `json:"banishesRemaining"`
+	CanSkip           bool              `json:"canSkip"`
+	SkipRewardText    string            `json:"skipRewardText"`
+	IsHexOffer        bool              `json:"isHexOffer"`
+	Choices           []UpgradeCardView `json:"choices"`
+}
+
+// DamageSourceStat 结算逐武器/连携/机关伤害占比明细（扁平结构体，零 map）。
+type DamageSourceStat struct {
+	SourceID string `json:"sourceId"`
+	Title    string `json:"title"`
+	Damage   int    `json:"damage"`
+	Percent  int    `json:"percent"`
 }
 
 type EmoteBroadcastView struct {
@@ -269,17 +289,19 @@ type EmoteBroadcastView struct {
 }
 
 type PlayerSettlementRow struct {
-	PlayerID         string `json:"playerId"`
-	Nickname         string `json:"nickname"`
-	HeroID           string `json:"heroId"`
-	Kills            int    `json:"kills"`
-	RevivesAssisted  int    `json:"revivesAssisted"`
-	ShrinesCompleted int    `json:"shrinesCompleted"`
-	PassXpEarned     int    `json:"passXpEarned"`
-	FestiveCoins     int    `json:"festiveCoins"`
-	IsMvp            bool   `json:"isMvp"`
-	Team             int    `json:"team"`
-	Won              bool   `json:"won"`
+	PlayerID         string             `json:"playerId"`
+	Nickname         string             `json:"nickname"`
+	HeroID           string             `json:"heroId"`
+	Kills            int                `json:"kills"`
+	RevivesAssisted  int                `json:"revivesAssisted"`
+	ShrinesCompleted int                `json:"shrinesCompleted"`
+	PassXpEarned     int                `json:"passXpEarned"`
+	FestiveCoins     int                `json:"festiveCoins"`
+	IsMvp            bool               `json:"isMvp"`
+	Team             int                `json:"team"`
+	Won              bool               `json:"won"`
+	IsBot            bool               `json:"isBot"`
+	DamageBreakdown  []DamageSourceStat `json:"damageBreakdown,omitempty"`
 }
 
 type SettlementSummary struct {

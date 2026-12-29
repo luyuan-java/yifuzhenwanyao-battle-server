@@ -397,7 +397,11 @@ func BuildUpgradeCards(levels map[string]int, seed int64) []protocol.UpgradeCard
 }
 
 func BuildUpgradeCardsForMode(levels map[string]int, seed int64, cloneWeaponID string) []protocol.UpgradeCardView {
-	// 与客户端 4 个道法槽对齐：已持满 4 把武器后只刷已有武器升级或心法；万法同源克隆赛仅允许强化锁定法宝与心法
+	return BuildUpgradeCardsFiltered(levels, nil, seed, cloneWeaponID)
+}
+
+func BuildUpgradeCardsFiltered(levels map[string]int, banished map[string]bool, seed int64, cloneWeaponID string) []protocol.UpgradeCardView {
+	// 与客户端 4 个道法槽对齐：已持满 4 把武器后只刷已有武器升级或心法；万法同源克隆赛仅允许强化锁定法宝与心法；已封印技能不再刷出
 	ownedWeapons := 0
 	for _, u := range UpgradePool {
 		if u.Category == "weapon" && levels[u.ID] > 0 {
@@ -407,6 +411,9 @@ func BuildUpgradeCardsForMode(levels map[string]int, seed int64, cloneWeaponID s
 	var eligible []UpgradeSpec
 	for _, u := range UpgradePool {
 		if levels[u.ID] >= u.MaxLevel {
+			continue
+		}
+		if banished != nil && banished[u.ID] {
 			continue
 		}
 		if cloneWeaponID != "" && u.Category == "weapon" && u.ID != cloneWeaponID {
@@ -483,9 +490,13 @@ func CountOwnedHexes(levels map[string]int) int {
 }
 
 func BuildHexCards(levels map[string]int, seed int64) []protocol.UpgradeCardView {
+	return BuildHexCardsFiltered(levels, nil, seed)
+}
+
+func BuildHexCardsFiltered(levels map[string]int, banished map[string]bool, seed int64) []protocol.UpgradeCardView {
 	var eligible []UpgradeSpec
 	for _, h := range HexCatalog {
-		if levels[h.ID] == 0 {
+		if levels[h.ID] == 0 && (banished == nil || !banished[h.ID]) {
 			eligible = append(eligible, h)
 		}
 	}
@@ -550,4 +561,31 @@ func ActivePlayerSynergies(levels map[string]int) []SynergySpec {
 		}
 	}
 	return out
+}
+
+// DamageSourceTitle 返回结算页伤害统计的规范中文来源名（若对应武器已飞升超武则显示超武名）。
+func DamageSourceTitle(sourceID string, levels map[string]int) string {
+	switch sourceID {
+	case "ultimate":
+		return "本命符法大招"
+	case "combo_blast":
+		return "连携·雷火天爆"
+	case "firecracker":
+		return "新春爆竹炸药桶"
+	case "xp_nova":
+		return "海克斯·灵珠爆煞"
+	case "revive_thunder":
+		return "海克斯·劫雷护道"
+	case "resonance":
+		return "全队五行共鸣"
+	case "thorns":
+		return "镇妖铜镜反震"
+	}
+	if evo := EvolvedTitle(sourceID, levels); evo != "" {
+		return evo + "（超武）"
+	}
+	if spec, ok := FindUpgrade(sourceID); ok {
+		return spec.Title
+	}
+	return "道家符法"
 }

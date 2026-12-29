@@ -136,6 +136,10 @@ type playerState struct {
 	shrinesCompleted    int
 	coinsCollected      int
 	rerollsRemaining    int
+	banishesRemaining   int
+	banishedIDs         map[string]bool
+	damageBySource      map[string]int
+	isBot               bool
 	pendingOffer        *protocol.UpgradeOfferView
 	offerWaitSec        float32
 	offerCounter        int64
@@ -217,6 +221,7 @@ type monsterState struct {
 type zoneState struct {
 	entityID   int64
 	kind       string
+	sourceTag  string
 	ownerID    string
 	team       int
 	hostile    bool
@@ -366,6 +371,9 @@ type BattleRoom struct {
 	rngState            uint64
 	idleEmptySec        float32
 	abandonedTimeoutSec float32
+	soloPaused          bool
+	speedScale          float32
+	speedSubAccum       float32
 }
 
 func NewBattleRoom(req protocol.CreateSessionRequest, sharedSecret string, onSettled func(roomID string)) *BattleRoom {
@@ -502,6 +510,7 @@ func NewBattleRoomWithSlowBrain(req protocol.CreateSessionRequest, sharedSecret 
 		players:             make(map[string]*playerState),
 		rngState:            uint64(now.UnixNano()) | 1,
 		abandonedTimeoutSec: defaultAbandonedEmpty,
+		speedScale:          1.0,
 	}
 	if req.PveConfig != nil && !IsPvpMode(mode) {
 		pve := sanitizePveTemplateConfig(req.PveConfig)
@@ -807,9 +816,12 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 			hp:               baseHp,
 			maxHp:            baseHp,
 			moveSpeed:        spec.MoveSpeed * r.playerSpeedMult * r.formation.SpeedMult,
-			connected:        true,
-			rerollsRemaining: 2,
-			upgradeLevels:    map[string]int{starterWeapon: 1},
+			connected:         true,
+			rerollsRemaining:  2,
+			banishesRemaining: 3,
+			banishedIDs:       make(map[string]bool),
+			damageBySource:    make(map[string]int),
+			upgradeLevels:     map[string]int{starterWeapon: 1},
 			damageMult:       dmgMult,
 			cooldownMult:     float32(math.Max(0.40, float64(cdMult))),
 			aoeRadiusBonus:   aoeBonus,
@@ -823,6 +835,12 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 		}
 		r.players[claims.PlayerID] = p
 		r.playerOrder = append(r.playerOrder, claims.PlayerID)
+		if r.humanPlayerCount() > 1 {
+			r.soloPaused = false
+			r.speedScale = 1.0
+			r.speedSubAccum = 0
+			r.removeAllAiAllies()
+		}
 	}
 
 	// 若票据带有房主共享主题皮肤，且当前房尚未覆盖，采用该零数值主题
@@ -898,11 +916,16 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 			p.offerCounter++
 			var cards []protocol.UpgradeCardView
 			if p.pendingOffer.IsHexOffer {
-				cards = BuildHexCards(p.upgradeLevels, int64(r.tick)+p.offerCounter*31)
+				cards = BuildHexCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*31)
+				if len(cards) == 0 {
+					p.pendingOffer.IsHexOffer = false
+					cards = BuildUpgradeCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
+				}
 			} else {
-				cards = BuildUpgradeCardsForMode(p.upgradeLevels, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
+				cards = BuildUpgradeCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*31, r.cloneWeaponID)
 			}
 			p.pendingOffer.RerollsRemaining = p.rerollsRemaining
+			p.pendingOffer.BanishesRemaining = p.banishesRemaining
 			p.pendingOffer.Choices = cards
 			r.sendToPlayer(p, protocol.ServerEnvelope{
 				Type:         "upgrade_offer",
@@ -912,6 +935,75 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 				PlayerID:     p.playerID,
 				UpgradeOffer: p.pendingOffer,
 			})
+		}
+	case "banish_upgrade":
+		if p.pendingOffer != nil && p.banishesRemaining > 0 {
+			targetID := msg.BanishID
+			if targetID == "" {
+				targetID = msg.UpgradeID
+			}
+			if targetID != "" && targetID != "bonus_recover_qi" {
+				found := false
+				for _, c := range p.pendingOffer.Choices {
+					if c.UpgradeID == targetID {
+						found = true
+						break
+					}
+				}
+				if found {
+					if p.banishedIDs == nil {
+						p.banishedIDs = make(map[string]bool)
+					}
+					p.banishedIDs[targetID] = true
+					p.banishesRemaining--
+					p.offerCounter++
+					var cards []protocol.UpgradeCardView
+					if p.pendingOffer.IsHexOffer {
+						cards = BuildHexCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*37)
+						if len(cards) == 0 {
+							p.pendingOffer.IsHexOffer = false
+							cards = BuildUpgradeCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*37, r.cloneWeaponID)
+						}
+					} else {
+						cards = BuildUpgradeCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.tick)+p.offerCounter*37, r.cloneWeaponID)
+					}
+					p.pendingOffer.RerollsRemaining = p.rerollsRemaining
+					p.pendingOffer.BanishesRemaining = p.banishesRemaining
+					p.pendingOffer.Choices = cards
+					r.sendToPlayer(p, protocol.ServerEnvelope{
+						Type:         "upgrade_offer",
+						ServerTimeMs: time.Now().UnixMilli(),
+						MatchID:      r.matchID,
+						RoomID:       r.roomID,
+						PlayerID:     p.playerID,
+						UpgradeOffer: p.pendingOffer,
+					})
+					r.broadcastSnapshot()
+				}
+			}
+		}
+	case "set_pause":
+		if r.canSoloControl() && !r.settled {
+			r.soloPaused = msg.Paused
+			r.broadcastSnapshot()
+		}
+	case "set_speed_scale":
+		if r.canSoloControl() && !r.settled {
+			switch {
+			case msg.SpeedScale <= 1.25:
+				r.speedScale = 1.0
+			case msg.SpeedScale <= 1.75:
+				r.speedScale = 1.5
+			default:
+				r.speedScale = 2.0
+			}
+			r.speedSubAccum = 0
+			r.broadcastSnapshot()
+		}
+	case "spawn_ai_allies":
+		if r.canSoloControl() && !r.settled {
+			r.syncAiAllies(p, msg.AiAllyCount)
+			r.broadcastSnapshot()
 		}
 	case "upgrade_relic":
 		if r.upgradeRelicWithCoins(p, msg.UpgradeID) {
@@ -1049,6 +1141,40 @@ func (r *BattleRoom) applyUpgradeChoice(p *playerState, upgradeID string) {
 }
 
 func (r *BattleRoom) stepSimulation() {
+	if r.settled || len(r.players) == 0 {
+		return
+	}
+	// 单人 PvE 真暂停：完全冻结战斗服时钟与全部刷怪/弹幕/冷却，仅保活心跳
+	if r.soloPaused && r.canSoloControl() {
+		r.tick++
+		if r.tick%10 == 0 {
+			r.broadcastSnapshot()
+		}
+		return
+	}
+	// 单人 PvE 爽刷倍速（1x / 1.5x / 2x）：通过固定步长子步推进，零穿墙零数值漂移
+	scale := float32(1.0)
+	if r.canSoloControl() && r.speedScale > 1.01 {
+		scale = r.speedScale
+	}
+	r.speedSubAccum += scale
+	subSteps := int(r.speedSubAccum)
+	if subSteps < 1 {
+		subSteps = 1
+	}
+	if subSteps > 2 {
+		subSteps = 2
+	}
+	r.speedSubAccum -= float32(subSteps)
+	for s := 0; s < subSteps; s++ {
+		r.stepSimulationOnce()
+		if r.settled {
+			return
+		}
+	}
+}
+
+func (r *BattleRoom) stepSimulationOnce() {
 	if r.settled || len(r.players) == 0 {
 		return
 	}
@@ -1212,7 +1338,7 @@ func (r *BattleRoom) shouldPauseForUpgrade() bool {
 	}
 	alive := 0
 	for _, p := range r.players {
-		if p.downed {
+		if p.downed || p.isBot {
 			continue
 		}
 		alive++
@@ -1345,6 +1471,11 @@ func (r *BattleRoom) stepPlayers() {
 				p.reviveProgress = float32(math.Max(0, float64(p.reviveProgress-tickDeltaSec*0.35)))
 			}
 			continue
+		}
+
+		// AI 陪玩道友：自动跟防、躲红圈、扶起倒地玩家、拾经验并适机放大招
+		if p.isBot {
+			r.stepAiAlly(p)
 		}
 
 		// 移动更新
@@ -1536,25 +1667,34 @@ func (r *BattleRoom) triggerTeamUpgradeOffers(team int) {
 		isHex := r.teamLevel[team]%3 == 0 && CountOwnedHexes(p.upgradeLevels) < 3
 		var choices []protocol.UpgradeCardView
 		if isHex {
-			choices = BuildHexCards(p.upgradeLevels, seed)
+			choices = BuildHexCardsFiltered(p.upgradeLevels, p.banishedIDs, seed)
 			if len(choices) == 0 {
 				isHex = false
 			}
 		}
 		if !isHex {
-			choices = BuildUpgradeCardsForMode(p.upgradeLevels, seed, r.cloneWeaponID)
+			choices = BuildUpgradeCardsFiltered(p.upgradeLevels, p.banishedIDs, seed, r.cloneWeaponID)
 		}
 		offer := &protocol.UpgradeOfferView{
-			OfferID:          p.offerCounter,
-			TeamLevel:        r.teamLevel[team],
-			RerollsRemaining: p.rerollsRemaining,
-			CanSkip:          true,
-			SkipRewardText:   "跳过：立即回复 15% 气血并获得 15 团队经验",
-			IsHexOffer:       isHex,
-			Choices:          choices,
+			OfferID:           p.offerCounter,
+			TeamLevel:         r.teamLevel[team],
+			RerollsRemaining:  p.rerollsRemaining,
+			BanishesRemaining: p.banishesRemaining,
+			CanSkip:           true,
+			SkipRewardText:    "跳过：立即回复 15% 气血并获得 15 团队经验",
+			IsHexOffer:        isHex,
+			Choices:           choices,
 		}
 		p.pendingOffer = offer
 		p.offerWaitSec = 0
+		if p.isBot {
+			if len(choices) > 0 {
+				r.applyUpgradeChoice(p, choices[0].UpgradeID)
+			} else {
+				p.pendingOffer = nil
+			}
+			continue
+		}
 		r.sendToPlayer(p, protocol.ServerEnvelope{
 			Type:         "upgrade_offer",
 			ServerTimeMs: time.Now().UnixMilli(),
@@ -1673,6 +1813,8 @@ func (r *BattleRoom) settleMatch(result string) {
 			FestiveCoins:     festiveCoins,
 			Team:             p.team,
 			Won:              won,
+			IsBot:            p.isBot,
+			DamageBreakdown:  buildDamageBreakdown(p),
 		})
 	}
 	if len(rows) > 0 {
@@ -1705,7 +1847,15 @@ func (r *BattleRoom) settleMatch(result string) {
 	})
 
 	if r.platformCallback != "" {
-		go r.postSettlementCallback(summary)
+		cbSummary := summary
+		humanRows := make([]protocol.PlayerSettlementRow, 0, len(rows))
+		for _, row := range rows {
+			if !row.IsBot {
+				humanRows = append(humanRows, row)
+			}
+		}
+		cbSummary.Players = humanRows
+		go r.postSettlementCallback(cbSummary)
 	}
 	if r.onSettled != nil {
 		r.onSettled(r.roomID)
@@ -1860,10 +2010,12 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 			Downed:           p.downed,
 			ReviveProgress:   p.reviveProgress,
 			Connected:        p.connected,
-			Kills:            p.kills,
-			CoinsCollected:   p.coinsCollected,
-			RerollsRemaining: p.rerollsRemaining,
-			PendingUpgrade:   p.pendingOffer != nil,
+			Kills:             p.kills,
+			CoinsCollected:    p.coinsCollected,
+			RerollsRemaining:  p.rerollsRemaining,
+			BanishesRemaining: p.banishesRemaining,
+			PendingUpgrade:    p.pendingOffer != nil,
+			IsBot:             p.isBot,
 			ActiveAbilityIDs: abilities,
 			ActiveAbilities:  activeDetails,
 			UltimateCooldown: p.ultimateCooldownSec,
@@ -2014,6 +2166,10 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 		PveShareCode:         r.pveShareCode,
 		BossTacticLabel:      r.currentBossTacticLabel(),
 		BossTacticSource:     r.currentBossTacticSource(),
+		SoloPaused:           r.soloPaused && r.canSoloControl(),
+		CanSoloControl:       r.canSoloControl(),
+		SpeedScale:           r.effectiveSpeedScale(),
+		AiAllyCount:          r.aiAllyCount(),
 	}
 }
 
@@ -2182,11 +2338,252 @@ func (r *BattleRoom) broadcastToTeam(team int, env protocol.ServerEnvelope) {
 func (r *BattleRoom) connectedCount() int {
 	n := 0
 	for _, p := range r.players {
-		if p.connected {
+		if p.connected && !p.isBot {
 			n++
 		}
 	}
 	return n
+}
+
+func (r *BattleRoom) humanPlayerCount() int {
+	n := 0
+	for _, p := range r.players {
+		if !p.isBot {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *BattleRoom) aiAllyCount() int {
+	n := 0
+	for _, p := range r.players {
+		if p.isBot {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *BattleRoom) canSoloControl() bool {
+	return !IsPvpMode(r.mode) && r.humanPlayerCount() == 1
+}
+
+func (r *BattleRoom) effectiveSpeedScale() float32 {
+	if !r.canSoloControl() || r.speedScale < 1.0 {
+		return 1.0
+	}
+	return r.speedScale
+}
+
+func (r *BattleRoom) removeAllAiAllies() {
+	kept := make([]string, 0, len(r.playerOrder))
+	for _, pid := range r.playerOrder {
+		if p, ok := r.players[pid]; ok && p.isBot {
+			delete(r.players, pid)
+			continue
+		}
+		kept = append(kept, pid)
+	}
+	r.playerOrder = kept
+}
+
+// syncAiAllies 单人免费 AI 道友助战（0..2 位，严格 0 付费数值；挑选与玩家不同的英雄助其激活 3 英雄「五行合鸣」）。
+func (r *BattleRoom) syncAiAllies(human *playerState, desired int) {
+	if human == nil || !r.canSoloControl() {
+		return
+	}
+	if desired < 0 {
+		desired = 0
+	}
+	if desired > 2 {
+		desired = 2
+	}
+	r.removeAllAiAllies()
+	if desired == 0 {
+		return
+	}
+	candidates := []struct {
+		heroID string
+		nick   string
+	}{
+		{"hero_lingyi", "[道伴] 清荷灵医"},
+		{"hero_leixiu", "[道伴] 玄霆道人"},
+		{"hero_daotong", "[道伴] 青云道童"},
+		{"hero_huofu", "[道伴] 赤焰符师"},
+		{"hero_jianxia", "[道伴] 玉衡剑侠"},
+	}
+	spawned := 0
+	for _, cand := range candidates {
+		if spawned >= desired {
+			break
+		}
+		if cand.heroID == human.heroID {
+			continue
+		}
+		spawned++
+		botID := fmt.Sprintf("bot_ally_%d", spawned)
+		spec := ResolveHero(cand.heroID)
+		starterWeapon := spec.StarterUpgrade
+		if r.cloneWeaponID != "" {
+			starterWeapon = r.cloneWeaponID
+		}
+		baseHp := int(math.Round(float64(spec.BaseMaxHp) * float64(r.formation.MaxHpMult)))
+		if baseHp < 50 {
+			baseHp = 50
+		}
+		ang := float64(spawned) * (2.0 * math.Pi / 3.0)
+		bx, by := r.clampToTeamArena(human.team, human.x+float32(math.Cos(ang)*2.6), human.y+float32(math.Sin(ang)*2.6))
+		bot := &playerState{
+			playerID:          botID,
+			nickname:          cand.nick,
+			heroID:            spec.ActorID,
+			equippedPetID:     "pet_fox_free",
+			x:                 bx,
+			y:                 by,
+			team:              human.team,
+			pickupRadius:      2.4 + r.formation.PickupBonus,
+			reviveSpeedMult:   r.formation.ReviveMult * 1.25,
+			hp:                baseHp,
+			maxHp:             baseHp,
+			moveSpeed:         spec.MoveSpeed * r.playerSpeedMult * r.formation.SpeedMult,
+			connected:         true,
+			isBot:             true,
+			rerollsRemaining:  0,
+			banishesRemaining: 0,
+			banishedIDs:       make(map[string]bool),
+			damageBySource:    make(map[string]int),
+			upgradeLevels:     map[string]int{starterWeapon: maxInt(1, r.teamLevel[human.team]/2)},
+			damageMult:        r.formation.DamageMult * 0.85,
+			cooldownMult:      float32(math.Max(0.45, float64(r.formation.CooldownMul))),
+			knownSynergies:    make(map[string]bool),
+		}
+		r.players[botID] = bot
+		r.playerOrder = append(r.playerOrder, botID)
+	}
+	r.broadcastBattleEvent(human.team, "event:ally", "道伴助战", fmt.Sprintf("已召来 %d 位免费 AI 道友同阵护道（可触发五行合鸣与自动互救）", spawned))
+}
+
+func (r *BattleRoom) stepAiAlly(bot *playerState) {
+	if bot == nil || bot.downed {
+		return
+	}
+	var human *playerState
+	for _, pid := range r.playerOrder {
+		cand := r.players[pid]
+		if !cand.isBot {
+			human = cand
+			break
+		}
+	}
+	// 1. 最高优先级：优先躲避脚下 Boss/敌方预警红圈
+	for _, z := range r.zones {
+		if !z.hostile {
+			continue
+		}
+		d := dist2D(bot.x, bot.y, z.x, z.y)
+		if d <= z.radius+1.1 {
+			dx, dy := bot.x-z.x, bot.y-z.y
+			if d < 0.01 {
+				dx, dy = 1, 0
+			} else {
+				dx /= d
+				dy /= d
+			}
+			bot.inputX, bot.inputY = dx, dy
+			return
+		}
+	}
+	// 2. 次高优先级：人类玩家或队友倒地时火速冲去拉人互救
+	for _, pid := range r.playerOrder {
+		ally := r.players[pid]
+		if ally.playerID != bot.playerID && ally.downed && !ally.extracted && ally.team == bot.team {
+			dx, dy := ally.x-bot.x, ally.y-bot.y
+			if d := dist2D(bot.x, bot.y, ally.x, ally.y); d > 0.6 {
+				bot.inputX, bot.inputY = dx/d, dy/d
+			} else {
+				bot.inputX, bot.inputY = 0, 0
+			}
+			return
+		}
+	}
+	// 3. 常规行为：环绕玩家 3.8u 护卫 + 适当风筝贴脸妖魔 + 适机放大招
+	var mx, my float32
+	nearMobCnt := 0
+	for _, m := range r.monsters {
+		if m.hp <= 0 {
+			continue
+		}
+		d := dist2D(bot.x, bot.y, m.x, m.y)
+		if d < 5.5 {
+			nearMobCnt++
+		}
+		if d < 3.2 && d > 0.01 {
+			mx += (bot.x - m.x) / d
+			my += (bot.y - m.y) / d
+		}
+	}
+	if bot.ultimateCooldownSec <= 0 && (nearMobCnt >= 4 || (human != nil && human.hp*2 <= human.maxHp)) {
+		r.castPlayerUltimate(bot)
+	}
+	if human != nil {
+		slotOffset := float64(1.0)
+		if bot.playerID == "bot_ally_2" {
+			slotOffset = -1.0
+		}
+		ang := float64(r.elapsedSec)*0.75 + slotOffset*1.8
+		tx := human.x + float32(math.Cos(ang)*3.8)
+		ty := human.y + float32(math.Sin(ang)*3.8)
+		dx, dy := tx-bot.x, ty-bot.y
+		if d := dist2D(bot.x, bot.y, tx, ty); d > 0.6 {
+			mx += (dx / d) * 0.85
+			my += (dy / d) * 0.85
+		}
+	}
+	if mag := float32(math.Hypot(float64(mx), float64(my))); mag > 0.1 {
+		bot.inputX, bot.inputY = mx/mag, my/mag
+	} else {
+		bot.inputX, bot.inputY = 0, 0
+	}
+}
+
+func buildDamageBreakdown(p *playerState) []protocol.DamageSourceStat {
+	if p == nil || len(p.damageBySource) == 0 {
+		return nil
+	}
+	total := 0
+	list := make([]protocol.DamageSourceStat, 0, len(p.damageBySource))
+	for src, dmg := range p.damageBySource {
+		if dmg <= 0 {
+			continue
+		}
+		total += dmg
+		list = append(list, protocol.DamageSourceStat{
+			SourceID: src,
+			Title:    DamageSourceTitle(src, p.upgradeLevels),
+			Damage:   dmg,
+		})
+	}
+	if total <= 0 || len(list) == 0 {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Damage != list[j].Damage {
+			return list[i].Damage > list[j].Damage
+		}
+		return list[i].SourceID < list[j].SourceID
+	})
+	if len(list) > 6 {
+		list = list[:6]
+	}
+	for i := range list {
+		pct := int(math.Round(float64(list[i].Damage) * 100.0 / float64(total)))
+		if pct < 1 {
+			pct = 1
+		}
+		list[i].Percent = pct
+	}
+	return list
 }
 
 func (r *BattleRoom) closeAllSinks() {

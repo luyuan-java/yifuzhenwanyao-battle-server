@@ -37,6 +37,11 @@ func applyProjectileVfxSkin(baseSprite, vfxSkinID string) string {
 
 // damageMonster 统一结算妖魔受击：若处于假动作/突进骗空后的 1.2s 破绽易伤窗，承受 +35% 暴击反打伤害。
 func (r *BattleRoom) damageMonster(m *monsterState, dmg int, ownerID string) int {
+	return r.damageMonsterFrom(m, dmg, ownerID, "weapon_basic")
+}
+
+// damageMonsterFrom 带来源标识的伤害结算，精准累计逐武器/连携/机关伤害占比统计。
+func (r *BattleRoom) damageMonsterFrom(m *monsterState, dmg int, ownerID, sourceID string) int {
 	if m == nil || m.hp <= 0 || dmg <= 0 {
 		return 0
 	}
@@ -45,6 +50,19 @@ func (r *BattleRoom) damageMonster(m *monsterState, dmg int, ownerID string) int
 		finalDmg = int(math.Round(float64(dmg) * 1.35))
 		if finalDmg <= dmg {
 			finalDmg = dmg + 1
+		}
+	}
+	dealt := minInt(m.hp, finalDmg)
+	if ownerID != "" && dealt > 0 {
+		if owner, ok := r.players[ownerID]; ok {
+			if owner.damageBySource == nil {
+				owner.damageBySource = make(map[string]int)
+			}
+			src := sourceID
+			if src == "" {
+				src = "weapon_basic"
+			}
+			owner.damageBySource[src] += dealt
 		}
 	}
 	m.hp -= finalDmg
@@ -129,18 +147,19 @@ func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 		ang := float64(i) * (2.0 * math.Pi / float64(burstCount))
 		r.nextEntityID++
 		r.projectiles = append(r.projectiles, &projectileState{
-			entityID:  r.nextEntityID,
-			ownerID:   p.playerID,
-			spriteID:  sprite,
-			vfxSkinID: p.equippedVfxID,
-			x:         p.x,
-			y:         p.y,
-			vx:        float32(math.Cos(ang)) * speed,
-			vy:        float32(math.Sin(ang)) * speed,
-			damage:    dmg,
-			radius:    1.05 + p.aoeRadiusBonus,
-			ttlSec:    1.35,
-			team:      p.team,
+			entityID:     r.nextEntityID,
+			ownerID:      p.playerID,
+			spriteID:     sprite,
+			vfxSkinID:    p.equippedVfxID,
+			x:            p.x,
+			y:            p.y,
+			vx:           float32(math.Cos(ang)) * speed,
+			vy:           float32(math.Sin(ang)) * speed,
+			damage:       dmg,
+			radius:       1.05 + p.aoeRadiusBonus,
+			ttlSec:       1.35,
+			team:         p.team,
+			sourceWeapon: "ultimate",
 		})
 	}
 	if p.heroID == "hero_lingyi" {
@@ -207,7 +226,7 @@ func (r *BattleRoom) newProjectile(p *playerState, sprite string, ang float64, s
 	return pr
 }
 
-func (r *BattleRoom) spawnZone(kind string, p *playerState, team int, hostile bool, x, y, radius, warn, ttl, pulse float32, damage, heal int) {
+func (r *BattleRoom) spawnZone(kind string, p *playerState, team int, hostile bool, x, y, radius, warn, ttl, pulse float32, damage, heal int) *zoneState {
 	r.nextEntityID++
 	z := &zoneState{
 		entityID: r.nextEntityID,
@@ -230,6 +249,7 @@ func (r *BattleRoom) spawnZone(kind string, p *playerState, team int, hostile bo
 	if warn <= 0 && pulse <= 0 {
 		r.applyZone(z)
 	}
+	return z
 }
 
 func (r *BattleRoom) hasActiveZone(ownerID, kind string) bool {
@@ -455,7 +475,7 @@ func (r *BattleRoom) stepProjectiles() {
 						}
 						m.chillSec = 2.5
 					}
-					r.damageMonster(m, hitDmg, proj.ownerID)
+					r.damageMonsterFrom(m, hitDmg, proj.ownerID, proj.sourceWeapon)
 					if !proj.orbit && proj.pierce <= 0 {
 						consumed = true
 						break
@@ -547,9 +567,24 @@ func (r *BattleRoom) applyZone(z *zoneState) {
 				r.detonateBarrel(b, z.ownerID)
 			}
 		}
+		srcID := z.sourceTag
+		if srcID == "" {
+			switch z.kind {
+			case "thunder":
+				srcID = "weapon_thunder"
+			case "fire":
+				srcID = "weapon_molotov"
+			case "heal":
+				srcID = "weapon_gourd"
+			case "bagua":
+				srcID = "weapon_book"
+			default:
+				srcID = z.kind
+			}
+		}
 		for _, m := range r.monsters {
 			if m.hp > 0 && (!IsDoufaMode(r.mode) || m.team == z.team) && dist2D(z.x, z.y, m.x, m.y) <= z.radius {
-				r.damageMonster(m, z.damage, z.ownerID)
+				r.damageMonsterFrom(m, z.damage, z.ownerID, srcID)
 			}
 		}
 		// 雷火交加连携：落雷命中友方火场附近直接引爆雷火天爆
@@ -604,7 +639,11 @@ func (r *BattleRoom) triggerWuxingResonance() {
 		}
 		dmg := int(float32(22+r.wave*5) * r.effectiveDamageMult(p) * squadBonus)
 		heal := int(float32(8) * squadBonus)
-		r.spawnZone("bagua", p, p.team, false, p.x, p.y, radius, 0, 0.7, 0, dmg, heal)
+		z := r.spawnZone("bagua", p, p.team, false, p.x, p.y, radius, 0, 0.7, 0, 0, 0)
+		z.sourceTag = "resonance"
+		z.damage = dmg
+		z.heal = heal
+		r.applyZone(z)
 	}
 }
 
@@ -646,7 +685,8 @@ func (r *BattleRoom) triggerReviveThunder(p *playerState) {
 	for i := 0; i < 4; i++ {
 		ang := float64(i) * (math.Pi / 2.0)
 		tx, ty := r.clampToTeamArena(p.team, p.x+float32(math.Cos(ang))*3.2, p.y+float32(math.Sin(ang))*3.2)
-		r.spawnZone("thunder", p, p.team, false, tx, ty, 2.2+p.aoeRadiusBonus, 0.15, 0.35, 0, dmg, 0)
+		z := r.spawnZone("thunder", p, p.team, false, tx, ty, 2.2+p.aoeRadiusBonus, 0.15, 0.35, 0, dmg, 0)
+		z.sourceTag = "revive_thunder"
 	}
 	for _, ally := range r.players {
 		if !ally.downed && ally.team == p.team {
@@ -746,7 +786,7 @@ func (r *BattleRoom) detonateBarrel(b *barrelState, ownerID string) {
 			continue
 		}
 		if dist2D(b.x, b.y, m.x, m.y) <= blastRadius {
-			r.damageMonster(m, dmg, ownerID)
+			r.damageMonsterFrom(m, dmg, ownerID, "firecracker")
 			if m.hp > 0 && (m.spec.IsBoss || m.elite) && m.vulnerableSec < 1.2 {
 				m.vulnerableSec = 1.2 // 爆竹震晕首领/精英，打出 1.2s 破绽易伤窗
 			}

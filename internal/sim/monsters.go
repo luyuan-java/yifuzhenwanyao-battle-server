@@ -476,7 +476,7 @@ func (r *BattleRoom) stepMonsters() {
 			}
 			r.damagePlayer(contactTarget, m.spec.TouchDmg, nil)
 			if contactTarget.thorns > 0 {
-				r.damageMonster(m, contactTarget.thorns, contactTarget.playerID)
+				r.damageMonsterFrom(m, contactTarget.thorns, contactTarget.playerID, "thorns")
 			}
 		}
 		kept = append(kept, m)
