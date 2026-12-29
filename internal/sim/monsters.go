@@ -17,7 +17,17 @@ func (r *BattleRoom) stepSpawning() {
 	if r.phase == "boss_clear_choice" || r.mode == ModeDuel {
 		return // 演武纯对战，不刷妖魔
 	}
-	if !IsDoufaMode(r.mode) {
+	if r.mode == ModeBlitzClimax {
+		if r.elapsedSec >= 2.0 && !r.bossSpawnedWaves[101] {
+			r.bossSpawnedWaves[101] = true
+			r.spawnMonster(BossGoldToadSpec, 1.25)
+		}
+		if r.elapsedSec >= 32.0 && !r.bossSpawnedWaves[102] {
+			r.bossSpawnedWaves[102] = true
+			stageScale := float32(1.20) + float32(maxInt(0, len(r.players)-1))*0.30
+			r.spawnMonster(BossThunderDrakeSpec, stageScale)
+		}
+	} else if !IsDoufaMode(r.mode) {
 		// 5 大首领轮番登场：Wave 3 金甲招财蟾王 / Wave 5 铜铃卫 / Wave 6 红莲灯魅娘 / Wave 8 玄坛石尊或九霄玄雷蛟；无尽模式每 2 波循环全部 5 大首领
 		earlyShift := 0
 		if r.earlyBoss {
@@ -166,6 +176,13 @@ func (r *BattleRoom) onMonsterKilled(m *monsterState, killerID string) {
 			}
 		}
 	}
+	fusionGain := 3
+	if m.spec.IsBoss {
+		fusionGain = 20
+	} else if m.elite {
+		fusionGain = 8
+	}
+	r.addFusionGauge(maxInt(0, minInt(1, killerTeam)), fusionGain)
 	// 掉落经验珠与元宝/宝箱（首领/精英按在场人数掉多个法宝宝箱，5 人开黑人人有份；坐标保证在场地内）
 	px, py := r.clampToTeamArena(m.team, m.x, m.y)
 	r.nextEntityID++

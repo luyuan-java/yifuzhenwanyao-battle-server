@@ -30,6 +30,8 @@ type CreateSessionRequest struct {
 	PlatformCallback  string             `json:"platformCallbackUrl"`
 	ExpectedPlayerIDs []string           `json:"expectedPlayerIds"`
 	PveConfig         *PveTemplateConfig `json:"pveConfig,omitempty"`
+	ChallengeSeed     uint64             `json:"challengeSeed,omitempty"`
+	ChallengeCode     string             `json:"challengeCode,omitempty"`
 }
 
 type CreateSessionResponse struct {
@@ -45,7 +47,7 @@ type CreateSessionResponse struct {
 
 // ClientMessage 客户端通过 WebSocket 发送的扁平指令包。
 type ClientMessage struct {
-	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "banish_upgrade" | "skip_upgrade" | "upgrade_relic" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "set_pause" | "set_speed_scale" | "spawn_ai_allies" | "ping"
+	Type         string  `json:"type"` // "input" | "choose_upgrade" | "reroll_upgrade" | "banish_upgrade" | "skip_upgrade" | "upgrade_relic" | "choose_endless" | "extract_now" | "emote" | "cast_ultimate" | "cast_coop_fusion" | "set_pause" | "set_speed_scale" | "spawn_ai_allies" | "ping"
 	Seq          int64   `json:"seq"`
 	MoveX        float32 `json:"moveX"`
 	MoveY        float32 `json:"moveY"`
@@ -123,6 +125,11 @@ type BattleSnapshot struct {
 	CanSoloControl bool    `json:"canSoloControl"`
 	SpeedScale     float32 `json:"speedScale"`
 	AiAllyCount    int     `json:"aiAllyCount"`
+	// 独创杀手锏：天罡合击满屏合体灵契 & 6 位确定性同图挑衅码
+	FusionGauge     int     `json:"fusionGauge"`
+	FusionActiveSec float32 `json:"fusionActiveSec"`
+	ChallengeSeed   uint64  `json:"challengeSeed"`
+	ChallengeCode   string  `json:"challengeCode"`
 }
 
 // ZoneView 地面法阵/火场/灵露圈/Boss 红圈预警（WarnRemaining>0 表示预警中，尚未生效）。
@@ -316,6 +323,8 @@ type SettlementSummary struct {
 	Affixes            []string              `json:"affixes"`
 	RoomThemeID        string                `json:"roomThemeId"`
 	TotalKills         int                   `json:"totalKills"`
+	ChallengeSeed      uint64                `json:"challengeSeed"`
+	ChallengeCode      string                `json:"challengeCode"`
 	Players            []PlayerSettlementRow `json:"players"`
 }
 

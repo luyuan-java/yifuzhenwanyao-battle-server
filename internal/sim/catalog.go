@@ -101,6 +101,32 @@ var Evolutions = []EvolutionSpec{
 	{WeaponID: "weapon_molotov", PassiveID: "passive_damage", Title: "三昧真火"},
 }
 
+// PairedPassiveForWeapon 返回触发该武器超武飞升所需的配对心法 ID。
+func PairedPassiveForWeapon(weaponID string) string {
+	for _, e := range Evolutions {
+		if e.WeaponID == weaponID {
+			return e.PassiveID
+		}
+	}
+	return "passive_cooldown"
+}
+
+const challengeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+// DeriveChallengeCode 由随机种子与模式确定性生成 6 位大写挑衅码（避开易混淆字符 0/O/1/I）。
+func DeriveChallengeCode(seed uint64, mode string) string {
+	h := seed ^ 0x9E3779B97F4A7C15
+	for i := 0; i < len(mode); i++ {
+		h = (h ^ uint64(mode[i])) * 1099511628211
+	}
+	var out [6]byte
+	for i := 0; i < 6; i++ {
+		out[i] = challengeAlphabet[int(h%uint64(len(challengeAlphabet)))]
+		h = (h >> 5) ^ (h * 6364136223846793005)
+	}
+	return string(out[:])
+}
+
 // EvolvedTitle 返回已飞升的超武名称（未满足条件返回空串）。
 func EvolvedTitle(weaponID string, levels map[string]int) string {
 	for _, e := range Evolutions {
@@ -120,6 +146,7 @@ const (
 	ModeSkillClone    = "skill_clone"    // 零加肝轮换：万法同源 · 全员克隆同法宝爽局
 	ModeGuardFurnace  = "guard_furnace"  // 零加肝轮换：护卫招财炉 · 守护广场中央聚宝炉
 	ModePolarityDoufa = "polarity_doufa" // 零加肝轮换：阴阳易势斗法 · 每 25 秒切换阳/阴极爆发
+	ModeBlitzClimax   = "blitz_climax"   // 独创杀手锏：90 秒零门槛极速高潮爽局（开局飞升超武 + 天命道果 + 双首领狂潮）
 )
 
 func IsDoufaMode(mode string) bool { return mode == ModeDoufa || mode == ModePolarityDoufa }
@@ -154,7 +181,7 @@ func ModeMaxPlayers(mode string, requested int) int {
 		return requested
 	case ModeSolo:
 		return 1
-	case ModeSkillClone, ModeGuardFurnace:
+	case ModeSkillClone, ModeGuardFurnace, ModeBlitzClimax:
 		if requested <= 0 || requested > 5 {
 			return 5
 		}
@@ -566,6 +593,8 @@ func ActivePlayerSynergies(levels map[string]int) []SynergySpec {
 // DamageSourceTitle 返回结算页伤害统计的规范中文来源名（若对应武器已飞升超武则显示超武名）。
 func DamageSourceTitle(sourceID string, levels map[string]int) string {
 	switch sourceID {
+	case "coop_fusion":
+		return "天罡合击·一符镇万妖"
 	case "ultimate":
 		return "本命符法大招"
 	case "combo_blast":

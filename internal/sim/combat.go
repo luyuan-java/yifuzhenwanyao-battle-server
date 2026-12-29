@@ -172,6 +172,85 @@ func (r *BattleRoom) castPlayerUltimate(p *playerState) {
 	} else {
 		p.hp = minInt(p.maxHp, p.hp+18)
 	}
+	fusionAdd := 40
+	for _, ally := range r.players {
+		if ally.playerID != p.playerID && !ally.downed && ally.team == p.team && dist2D(p.x, p.y, ally.x, ally.y) <= 10.0 {
+			fusionAdd = 50
+			break
+		}
+	}
+	r.addFusionGauge(p.team, fusionAdd)
+}
+
+func (r *BattleRoom) addFusionGauge(team, delta int) {
+	if delta <= 0 || r.settled || team < 0 || team > 1 {
+		return
+	}
+	prev := r.fusionGauge[team]
+	next := minInt(100, prev+delta)
+	r.fusionGauge[team] = next
+	if prev < 100 && next >= 100 {
+		r.broadcastBattleEvent(team, "event:fusion_ready", "合击就绪", "【天罡合击·一符镇万妖】灵契已满！点击合击阵印或按 F 引爆满屏镇妖大阵！")
+	}
+}
+
+// castCoopFusion 杀手锏 ①：多人协同（单人局与免费伴随灵宠/AI道伴对等共鸣）触发满屏「天罡合击·一符镇万妖」。
+func (r *BattleRoom) castCoopFusion(p *playerState) bool {
+	if r.settled || p == nil || p.downed {
+		return false
+	}
+	team := maxInt(0, minInt(1, p.team))
+	if r.fusionGauge[team] < 100 {
+		return false
+	}
+	r.fusionGauge[team] = 0
+	r.fusionActiveSec[team] = 2.4
+
+	var cx, cy float32
+	linked := 0
+	for _, pid := range r.playerOrder {
+		ally := r.players[pid]
+		if ally.team != team || ally.downed {
+			continue
+		}
+		linked++
+		cx += ally.x
+		cy += ally.y
+		heal := maxInt(25, ally.maxHp*35/100)
+		ally.hp = minInt(ally.maxHp, ally.hp+heal)
+		if ally.hasteBoostSec < 3.5 {
+			ally.hasteBoostSec = 3.5
+		}
+	}
+	if linked > 0 {
+		cx /= float32(linked)
+		cy /= float32(linked)
+	} else {
+		cx, cy = p.x, p.y
+		linked = 1
+	}
+
+	r.spawnZone("coop_fusion", p, team, false, cx, cy, 12.5, 0, 1.8, 0, 0, 0)
+	fusionDmg := int(float32(95+r.teamLevel[team]*16+maxInt(0, linked-1)*24) * r.effectiveDamageMult(p))
+	targets := append([]*monsterState(nil), r.monsters...)
+	for _, m := range targets {
+		if m.hp <= 0 || (IsDoufaMode(r.mode) && m.team != team) {
+			continue
+		}
+		if m.spec.IsBoss || m.elite {
+			if m.vulnerableSec < 1.8 {
+				m.vulnerableSec = 1.8 // 震碎首领护体，打出 1.8s 黄金破绽易伤窗
+			}
+		}
+		r.damageMonsterFrom(m, fusionDmg, p.playerID, "coop_fusion")
+	}
+	partnerTag := "道友同心"
+	if linked <= 1 {
+		partnerTag = "灵宠共鸣"
+	}
+	r.broadcastBattleEvent(team, "event:fusion", p.nickname,
+		fmt.Sprintf("发动【天罡合击·一符镇万妖】（%s）！震碎首领护体 1.8s 黄金破绽，全队护体回春！", partnerTag))
+	return true
 }
 
 // nearestTargetPos 返回某阵营在 (x,y) 附近最近的可攻击目标：妖魔；PvP 模式下还包括敌方存活玩家。

@@ -369,6 +369,10 @@ type BattleRoom struct {
 	barrels          []*barrelState
 	nextBarrelAtSec  float32
 	rngState            uint64
+	initialSeed         uint64
+	challengeCode       string
+	fusionGauge         [2]int
+	fusionActiveSec     [2]float32
 	idleEmptySec        float32
 	abandonedTimeoutSec float32
 	soloPaused          bool
@@ -444,6 +448,9 @@ func NewBattleRoomWithSlowBrain(req protocol.CreateSessionRequest, sharedSecret 
 		timeLimit = 180.0
 		furnaceHp = 1000
 		furnaceMaxHp = 1000
+	case ModeBlitzClimax:
+		timeLimit = 90.0
+		wave = 5
 	}
 	now := time.Now()
 	formation := ResolveFormation(req.FormationID)
@@ -511,6 +518,21 @@ func NewBattleRoomWithSlowBrain(req protocol.CreateSessionRequest, sharedSecret 
 		rngState:            uint64(now.UnixNano()) | 1,
 		abandonedTimeoutSec: defaultAbandonedEmpty,
 		speedScale:          1.0,
+	}
+	if req.ChallengeSeed != 0 {
+		r.rngState = req.ChallengeSeed | 1
+	}
+	r.initialSeed = r.rngState
+	if req.ChallengeCode != "" {
+		r.challengeCode = req.ChallengeCode
+	} else {
+		r.challengeCode = DeriveChallengeCode(r.initialSeed, mode)
+	}
+	if mode == ModeBlitzClimax {
+		r.teamLevel = [2]int{5, 5}
+		r.nextLevelXp = [2]int{180, 180}
+		r.fusionGauge = [2]int{65, 65}
+		r.nextBarrelAtSec = 3.0
 	}
 	if req.PveConfig != nil && !IsPvpMode(mode) {
 		pve := sanitizePveTemplateConfig(req.PveConfig)
@@ -833,6 +855,32 @@ func (r *BattleRoom) handleJoin(claims ticket.BattleClaims, sink *ClientSink) {
 		if p.nickname == "" {
 			p.nickname = claims.PlayerID
 		}
+		if r.mode == ModeBlitzClimax {
+			// 90 秒极速高潮爽局：开局直接满级 Lv.5 主武 + 配对心法觉醒超武 + 赠送 1 件法宝 + 首轮天命道果选卡
+			p.upgradeLevels[starterWeapon] = 5
+			paired := PairedPassiveForWeapon(starterWeapon)
+			p.upgradeLevels[paired] = 1
+			if paired == "passive_cooldown" {
+				p.cooldownMult = float32(math.Max(0.40, float64(p.cooldownMult)*0.88))
+			} else if paired == "passive_damage" {
+				p.damageMult += 0.20
+			}
+			r.grantRandomRelic(p)
+			p.offerCounter++
+			hexChoices := BuildHexCardsFiltered(p.upgradeLevels, p.banishedIDs, int64(r.initialSeed&0x7fffffff)+int64(idx)*29)
+			if len(hexChoices) > 0 {
+				p.pendingOffer = &protocol.UpgradeOfferView{
+					OfferID:           p.offerCounter,
+					TeamLevel:         5,
+					RerollsRemaining:  p.rerollsRemaining,
+					BanishesRemaining: p.banishesRemaining,
+					CanSkip:           true,
+					SkipRewardText:    "跳过：立即回复 15% 气血并直接迎战高潮首领",
+					IsHexOffer:        true,
+					Choices:           hexChoices,
+				}
+			}
+		}
 		r.players[claims.PlayerID] = p
 		r.playerOrder = append(r.playerOrder, claims.PlayerID)
 		if r.humanPlayerCount() > 1 {
@@ -1057,6 +1105,10 @@ func (r *BattleRoom) handleClientMsg(playerID string, msg protocol.ClientMessage
 		}
 	case "cast_ultimate":
 		r.castPlayerUltimate(p)
+	case "cast_coop_fusion":
+		if r.castCoopFusion(p) {
+			r.broadcastSnapshot()
+		}
 	case "emote":
 		if msg.EmoteID != "" {
 			r.broadcast(protocol.ServerEnvelope{
@@ -1205,9 +1257,22 @@ func (r *BattleRoom) stepSimulationOnce() {
 	}
 
 	r.elapsedSec += tickDeltaSec
+	for t := 0; t < 2; t++ {
+		if r.fusionActiveSec[t] > 0 {
+			r.fusionActiveSec[t] = float32(math.Max(0, float64(r.fusionActiveSec[t]-tickDeltaSec)))
+		}
+	}
 
-	// 1. 更新波次推进（1v1 演武无波次；合作/斗法每 22 秒推进波次）
-	if r.mode != ModeDuel {
+	// 1. 更新波次推进（1v1 演武无波次；90s 极速高潮从第 5 波冲刺至第 8 波；合作/斗法每 22 秒推进波次）
+	if r.mode == ModeBlitzClimax {
+		targetWave := 5 + int(r.elapsedSec/25.0)
+		if targetWave > maxWaveNormal {
+			targetWave = maxWaveNormal
+		}
+		if targetWave > r.wave {
+			r.wave = targetWave
+		}
+	} else if r.mode != ModeDuel {
 		targetWave := int(r.elapsedSec/22.0) + 1
 		if !r.endlessMode && targetWave > maxWaveNormal {
 			targetWave = maxWaveNormal
@@ -1300,6 +1365,10 @@ func (r *BattleRoom) stepSimulationOnce() {
 				r.settleMatch("victory")
 				return
 			}
+		}
+		if r.mode == ModeBlitzClimax && r.timeLimitSec > 0 && r.elapsedSec >= r.timeLimitSec {
+			r.settleMatch("victory")
+			return
 		}
 		aliveCount := 0
 		for _, pid := range r.playerOrder {
@@ -1761,6 +1830,7 @@ func (r *BattleRoom) stepShrines() {
 					r.spawnGreedElite(s.x, s.y)
 				}
 				r.teamXp[0] += 45
+				r.addFusionGauge(0, 35)
 			}
 		}
 	}
@@ -1833,6 +1903,8 @@ func (r *BattleRoom) settleMatch(result string) {
 		Affixes:            append([]string(nil), r.affixes...),
 		RoomThemeID:        r.roomThemeID,
 		TotalKills:         r.totalKills,
+		ChallengeSeed:      r.initialSeed,
+		ChallengeCode:      r.challengeCode,
 		Players:            rows,
 	}
 
@@ -2170,6 +2242,10 @@ func (r *BattleRoom) buildSnapshotForTeam(filterTeam int) protocol.BattleSnapsho
 		CanSoloControl:       r.canSoloControl(),
 		SpeedScale:           r.effectiveSpeedScale(),
 		AiAllyCount:          r.aiAllyCount(),
+		FusionGauge:          r.fusionGauge[maxInt(0, filterTeam)],
+		FusionActiveSec:      r.fusionActiveSec[maxInt(0, filterTeam)],
+		ChallengeSeed:        r.initialSeed,
+		ChallengeCode:        r.challengeCode,
 	}
 }
 
